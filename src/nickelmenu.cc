@@ -1,23 +1,34 @@
 #include <QAction>
+#include <QApplication>
 #include <QCoreApplication>
+#include <QDesktopWidget>
+#include <QEvent>
 #include <QFile>
+#include <QKeyEvent>
 #include <QLayout>
 #include <QMenu>
 #include <QMetaProperty>
+#include <QPointer>
 #include <QPushButton>
 #include <QRect>
-#include <QRegularExpression>
 #include <QString>
-#include <QUrl>
+#include <QTimer>
+#include <QVector>
 #include <QWidget>
 #include <QWidgetAction>
 
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <NickelHook.h>
 
 #include "action.h"
+#include "argtransform.h"
 #include "config.h"
 #include "nickelmenu.h"
 #include "util.h"
@@ -72,6 +83,7 @@ void (*MainNavView_MainNavView)(MainNavView*, QWidget* parent);
 void (*MainNavButton_MainNavButton)(MainNavButton*, QWidget* parent);
 void (*MainNavButton_setPixmap)(MainNavButton*, QString const& pixmapName);
 void (*MainNavButton_setActivePixmap)(MainNavButton*, QString const& pixmapName);
+void (*MainNavButton_setActive)(MainNavButton*, bool active); // switches between the pixmaps
 void (*MainNavButton_setText)(MainNavButton*, QString const& text);
 void (*MainNavButton_tapped)(MainNavButton*); // signal
 
@@ -84,6 +96,7 @@ void (*MenuTextItem_MenuTextItem)(MenuTextItem*, QWidget* parent, bool checkable
 void (*MenuTextItem_setText)(MenuTextItem*, QString const& text);
 void (*MenuTextItem_setTextItalics)(MenuTextItem*, bool italic);
 void (*MenuTextItem_registerForTapGestures)(MenuTextItem*);
+void (*MenuTextItem_setSelected)(MenuTextItem*, bool selected);
 
 // NickelTouchMenu decoration (caret/pointer) API. Resolved optionally
 // (15505+); used only when the menu_main_15505_caret option is set. The caret
@@ -106,6 +119,18 @@ void (*SelectionMenuController_lookupBaidu)(SelectionMenuController*); // 19086+
 void (*SelectionMenuController_addMenuItem)(SelectionMenuController*, SelectionMenuView* smv, MenuTextItem* mti, const char *slot); // note: the MenuTextItem is created by SelectionMenuController_createMenuTextItem, with smv as the parent (the first QWidget* argument)
 void (*SelectionMenuView_addMenuItem)(SelectionMenuView*, MenuTextItem *mti); // note: this adds the separator and the item (it doesn't connect signals or things like that)
 void (*WebSearchMixinBase_doWikipediaSearch)(WebSearchMixinBase *, QString const& selection, QString const& locale);
+
+// Extra selection menu arguments (14622+). This uses the same method as Nickel's
+// ReadingViewMixin::readingView to get the view.
+typedef QWidget ReadingView;
+typedef void Content; // note: Volume is a subclass
+typedef Content Volume;
+QWidget *(*MainWindowController_viewWithObjectName)(MainWindowController*, QString const& name);
+QString (*ReadingView_getChapterTitle)(ReadingView*);
+Volume *(*ReadingView_getVolume)(ReadingView*); // 15875+ (before, it returned a copy, see nm_selmenu_extra)
+QString (*Content_getTitle)(Content*);
+QString (*Content_getAttribution)(Content*);
+QString (*Content_getId)(Content*);
 
 static struct nh_info NickelMenu = (struct nh_info){
     .name            = "NickelMenu",
@@ -148,6 +173,7 @@ static struct nh_dlsym NickelMenuDlsym[] = {
     {.name = "_ZN13MainNavButtonC1EP7QWidget",                       .out = nh_symoutptr(MainNavButton_MainNavButton),         .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButtonC1EP7QWidget
     {.name = "_ZN13MainNavButton9setPixmapERK7QString",              .out = nh_symoutptr(MainNavButton_setPixmap),             .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButton9setPixmapERK7QString
     {.name = "_ZN13MainNavButton15setActivePixmapERK7QString",       .out = nh_symoutptr(MainNavButton_setActivePixmap),       .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButton15setActivePixmapERK7QString
+    {.name = "_ZN13MainNavButton9setActiveEb",                       .out = nh_symoutptr(MainNavButton_setActive),             .desc = "main menu button active icon (15505+)",          .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButton9setActiveEb
     {.name = "_ZN13MainNavButton7setTextERK7QString",                .out = nh_symoutptr(MainNavButton_setText),               .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButton7setTextERK7QString
     {.name = "_ZN13MainNavButton6tappedEv",                          .out = nh_symoutptr(MainNavButton_tapped),                .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN13MainNavButton6tappedEv
     {.name = "_ZN15NickelTouchMenuC2EP7QWidget18DecorationPosition", .out = nh_symoutptr(NickelTouchMenu_NickelTouchMenu),     .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN15NickelTouchMenuC2EP7QWidget18DecorationPosition
@@ -155,6 +181,8 @@ static struct nh_dlsym NickelMenuDlsym[] = {
     {.name = "_ZN12MenuTextItem7setTextERK7QString",                 .out = nh_symoutptr(MenuTextItem_setText),                .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN12MenuTextItem7setTextERK7QString
     {.name = "_ZN12MenuTextItem14setTextItalicsEb",                  .out = nh_symoutptr(MenuTextItem_setTextItalics),         .desc = "main menu popover italics (15505+)",             .optional = true}, //libnickel 4.23.15505 * _ZN12MenuTextItem14setTextItalicsEb
     {.name = "_ZN12MenuTextItem22registerForTapGesturesEv",          .out = nh_symoutptr(MenuTextItem_registerForTapGestures), .desc = "bottom nav main menu button injection (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN12MenuTextItem22registerForTapGesturesEv
+
+    {.name = "_ZN12MenuTextItem11setSelectedEb",                     .out = nh_symoutptr(MenuTextItem_setSelected),            .desc = "main menu popover check marks (15505+)",         .optional = true}, //libnickel 4.23.15505 * _ZN12MenuTextItem11setSelectedEb
 
     // main menu popover caret/decoration (15505+) — optional; used by menu_main_15505_caret
     {.name = "_ZN15NickelTouchMenu14showDecorationEb",                           .out = nh_symoutptr(NickelTouchMenu_showDecoration),             .desc = "main menu popover caret (15505+)", .optional = true}, //libnickel 4.23.15505 * _ZN15NickelTouchMenu14showDecorationEb
@@ -171,6 +199,14 @@ static struct nh_dlsym NickelMenuDlsym[] = {
 
     // selection menu injection (parental controls enabled)
     {.name = "_ZN23SelectionMenuController14onSearchInBookEv",     .out = nh_symoutptr(SelectionMenuController_onSearchInBook), .desc = "selection menu injection (14601+, parental controls enabled)", .optional = true}, //libnickel 4.20.14601 * _ZN23SelectionMenuController14onSearchInBookEv
+
+    // extra selection menu arguments (14622+)
+    {.name = "_ZNK20MainWindowController18viewWithObjectNameERK7QString", .out = nh_symoutptr(MainWindowController_viewWithObjectName), .desc = "selection menu extra arguments (14622+)",               .optional = true}, //libnickel 4.20.14622 * _ZNK20MainWindowController18viewWithObjectNameERK7QString
+    {.name = "_ZN11ReadingView15getChapterTitleEv",                       .out = nh_symoutptr(ReadingView_getChapterTitle),             .desc = "selection menu extra arguments - chapter title (14622+)", .optional = true}, //libnickel 4.20.14622 * _ZN11ReadingView15getChapterTitleEv
+    {.name = "_ZNK11ReadingView9getVolumeEv",                             .out = nh_symoutptr(ReadingView_getVolume),                   .desc = "selection menu extra arguments - book (15875+)",        .optional = true}, //libnickel 4.25.15875 * _ZNK11ReadingView9getVolumeEv
+    {.name = "_ZNK7Content8getTitleEv",                                   .out = nh_symoutptr(Content_getTitle),                        .desc = "selection menu extra arguments - book title (15875+)",  .optional = true}, //libnickel 4.25.15875 * _ZNK7Content8getTitleEv
+    {.name = "_ZNK7Content14getAttributionEv",                            .out = nh_symoutptr(Content_getAttribution),                  .desc = "selection menu extra arguments - book author (15875+)", .optional = true}, //libnickel 4.25.15875 * _ZNK7Content14getAttributionEv
+    {.name = "_ZNK7Content5getIdEv",                                      .out = nh_symoutptr(Content_getId),                           .desc = "selection menu extra arguments - book id (15875+)",     .optional = true}, //libnickel 4.25.15875 * _ZNK7Content5getIdEv
 
     // null
     {0},
@@ -198,7 +234,43 @@ typedef char *(*nm_argtransform_t)(void *data, const char *arg);
 
 // nm_menu_item_do runs a nm_menu_item_t and must be called from the thread of a
 // signal handler. argtransform and argtransform_data are optional.
-static void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *argtransform_data);
+// If silent is true, messages, toasts, and errors are only logged. While it is
+// running, the config is locked, and other items are ignored.
+static void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *argtransform_data, bool silent = false);
+
+// nm_later runs a function on the current thread's event loop after a delay.
+static void nm_later(int msec, std::function<void()> fn);
+
+// nm_opt_int gets an integer from an experimental option.
+static int nm_opt_int(const char *key, int def);
+
+// nm_popup_show builds and shows a menu from scratch (15505+). The parent is
+// the ID of the submenu to show, or 0 for the menu itself. One of btn or pmenu
+// must be set. If it is btn, the menu is attached to it. If it is pmenu, the menu
+// is shown next to it with the top at y (global), and pmenu stays open until an
+// item is selected.
+static void nm_popup_show(QWidget *btn, QMenu *pmenu, int y, nm_menu_location_t loc, int parent);
+
+// nm_submenu_show shows a submenu next to the menu containing its item, after the
+// current event is handled. It does nothing if the menu is closed or the config
+// changes before then.
+static void nm_submenu_show(QMenu *pmenu, QWidget *item, nm_menu_item_t *it);
+
+// nm_menu_visible gets the items to show for a menu, without the unnecessary
+// separators.
+static QVector<nm_menu_item_t*> nm_menu_visible(nm_menu_location_t loc, int parent);
+
+// nm_menu_item_state gets the state of the thing an item toggles, or -1 if it
+// isn't a toggle, isn't known, or showing the state isn't enabled.
+static int nm_menu_item_state(nm_menu_item_t *it);
+
+// nm_menu_align reserves the space for the check mark on all items in a menu, so
+// the labels of the ones with and without it start at the same position.
+static void nm_menu_align(QMenu *menu);
+
+// nm_events_setup sets up the on_* and key items. It only does something the
+// first time it is called.
+static void nm_events_setup();
 
 // _nm_menu_inject handles the QMenu::aboutToShow signal and injects menu items.
 static void _nm_menu_inject(void *nmc, QMenu *menu, nm_menu_location_t loc, int at);
@@ -264,20 +336,23 @@ QString nm_menu_pixmap(const char *custom, const char *custom_temp_out, const ch
     if (!custom || !custom_temp_out)
         return QString(fallback);
 
+    // if there isn't a fallback, we still need something to get the size from
+    const char *reference = fallback ? fallback : ":/images/home/main_nav_more.png";
+
     QImage a;
     if (!a.load(QString(custom))) {
-        NM_LOG("nm_menu_pixmap: error loading '%s', falling back to '%s': %s", custom, fallback, QFile::exists(custom) ? "failed to load image" : "image does not exist");
+        NM_LOG("nm_menu_pixmap: error loading '%s', falling back to '%s': %s", custom, fallback ? fallback : "(none)", QFile::exists(custom) ? "failed to load image" : "image does not exist");
         return QString(fallback);
     }
 
     QPixmap b;
-    if (!b.load(QString(fallback))) {
-        NM_LOG("nm_menu_pixmap: error loading default pixmap '%s': %s", fallback, QFile::exists(fallback) ? "failed to load image" : "image does not exist");
+    if (!b.load(QString(reference))) {
+        NM_LOG("nm_menu_pixmap: error loading default pixmap '%s': %s", reference, QFile::exists(reference) ? "failed to load image" : "image does not exist");
         return QString(fallback);
     }
 
     QImage c = a.scaled(b.size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    NM_LOG("nm_menu_pixmap: resized '%s' to match '%s' (%dx%d): %dx%d", custom, fallback, b.size().width(), b.size().height(), c.size().width(), c.size().height());
+    NM_LOG("nm_menu_pixmap: resized '%s' to match '%s' (%dx%d): %dx%d", custom, reference, b.size().width(), b.size().height(), c.size().width(), c.size().height());
 
     if (!c.save(QString(custom_temp_out), "PNG")) {
         NM_LOG("nm_menu_pixmap: error saving resized pixmap to '%s'", custom_temp_out);
@@ -331,6 +406,7 @@ static void main_nav_button_configure(MainNavButton *btn, const char *label, con
 extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavView *_this, QWidget *parent) {
     NM_LOG("MainNavView::MainNavView(%p, %p)", _this, parent);
     MainNavView_MainNavView(_this, parent);
+    nm_events_setup();
 
     if (!MainNavButton_MainNavButton || !MainNavButton_setPixmap || !MainNavButton_setActivePixmap || !MainNavButton_setText || !MainNavButton_setText) {
         NM_LOG("Could not find required MainNavButton symbols, cannot add tab button for NickelMenu main menu.");
@@ -346,6 +422,8 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavVie
     NM_LOG("Default main menu has %d buttons", bl->count());
     for (int i = 0; i < bl->count(); ++i) {
         QWidget *widget = bl->itemAt(i)->widget();
+        if (!widget)
+            continue;
         NM_LOG("Main menu button %d = %s", i, widget ->objectName().toUtf8().constData());
 
         MainNavButton *btn = qobject_cast<MainNavButton*>(widget);
@@ -377,6 +455,11 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavVie
         return;
     }
 
+    if (!enabled && !nm_global_config_main_needed()) {
+        NM_LOG("Main menu is empty and there are items in other menus, not adding NickelMenu button");
+        return;
+    }
+
     NM_LOG("Adding main menu button in tab bar for firmware 4.23.15505+.");
     MainNavButton *btn = reinterpret_cast<MainNavButton*>(calloc(1, 256));
     if (!btn) { // way larger than a MainNavButton, but better to be safe
@@ -385,11 +468,17 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavVie
     }
 
     MainNavButton_MainNavButton(btn, parent);
+    const char *icon        = nm_global_config_experimental("menu_main_15505_icon");
+    const char *icon_active = nm_global_config_experimental("menu_main_15505_icon_active");
+    if (!icon && !icon_active && QFile::exists(NM_CONFIG_DIR "/.icon.png") && QFile::exists(NM_CONFIG_DIR "/.icon_active.png")) {
+        icon        = NM_CONFIG_DIR "/.icon.png";
+        icon_active = NM_CONFIG_DIR "/.icon_active.png";
+    }
     main_nav_button_configure(btn,
         nm_global_config_experimental("menu_main_15505_label") ?: "NickelMenu",
-        nm_global_config_experimental("menu_main_15505_icon"),
+        icon,
         ":/images/home/main_nav_more.png",
-        nm_global_config_experimental("menu_main_15505_icon_active"),
+        icon_active,
         ":/images/home/main_nav_more_active.png"
     );
     btn->setObjectName("nmButton");
@@ -402,223 +491,517 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavVie
     sh->setVisible(false);
 
     QWidget::connect(sh, &QPushButton::pressed, [btn] {
-        if (!NickelTouchMenu_NickelTouchMenu || !MenuTextItem_MenuTextItem || !MenuTextItem_setText || !MenuTextItem_registerForTapGestures) {
-            NM_LOG("could not find required NickelTouchMenu and MenuTextItem symbols for generating menu");
-            ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Could not find required NickelTouchMenu and MenuTextItem symbols for generating menu (this is a bug)."));
-            return;
-        }
-
         NM_LOG("checking for config updates");
         int rev = nm_global_config_update();
         NM_LOG("revision = %d", rev);
 
-        NM_LOG("building menu");
-
-        size_t items_n;
-        nm_menu_item_t **items = nm_global_config_items(&items_n);
-
-        if (!items) {
-            NM_LOG("failed to get menu items");
-            ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Failed to get menu items (this might be a bug)."));
-            return;
-        }
-
-        NickelTouchMenu *menu = reinterpret_cast<NickelTouchMenu*>(calloc(1, 512)); // about 3x larger than the largest menu I've seen in 15505 (most inherit from NickelTouchMenu) to be on the safe side
-        if (!menu) {
-            NM_LOG("failed to allocate memory for menu");
-            ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Failed to allocate memory for menu."));
-            return;
-        }
-
-        // Appearance options for the from-scratch main-menu popover. Defaults
-        // preserve the stock appearance, so all of these are no-ops unless set.
-        // `decoration` is the DecorationPosition enum Nickel draws its native
-        // popover caret with (the caret itself is gated on `caret`, since it
-        // also needs a parent and a target rect — see below); offset_x/_y nudge
-        // the popup, e.g. to add a screen-edge margin.
-        const char *nm_deco_s  = nm_global_config_experimental("menu_main_15505_decoration");
-        const char *nm_offx_s  = nm_global_config_experimental("menu_main_15505_offset_x");
-        const char *nm_offy_s  = nm_global_config_experimental("menu_main_15505_offset_y");
-        const char *nm_caret_s = nm_global_config_experimental("menu_main_15505_caret");
-        int  nm_deco  = nm_deco_s ? (int) strtol(nm_deco_s, nullptr, 10) : 3;
-        int  nm_offx  = nm_offx_s ? (int) strtol(nm_offx_s, nullptr, 10) : 0;
-        int  nm_offy  = nm_offy_s ? (int) strtol(nm_offy_s, nullptr, 10) : 0;
-        bool nm_caret = nm_caret_s && nm_caret_s[0] == '1';
-        const char *nm_fsep_s = nm_global_config_experimental("menu_main_15505_flush_separators");
-        bool nm_fsep = nm_fsep_s && nm_fsep_s[0] == '1';
-        const char *nm_ital_s = nm_global_config_experimental("menu_main_15505_italic");
-        bool nm_ital = nm_ital_s ? nm_ital_s[0] == '1' : true; // stock items are italic
-
-        // The caret (drawDecoration) hard-requires a parent widget: its first
-        // check is `if (!d->parent) return`, and it maps the caret anchor point
-        // via parent->mapFromGlobal(). Parent to the top-level window (global ≈
-        // window coords). Without the caret, keep the stock nullptr parent.
-        QWidget *nm_parent = nm_caret ? btn->window() : nullptr;
-        NickelTouchMenu_NickelTouchMenu(menu, nm_parent, nm_deco);
-
-        for (size_t i = 0; i < items_n; i++) {
-            nm_menu_item_t *it = items[i];
-            if (it->loc != NM_MENU_LOCATION(main))
-                continue;
-
-            NM_LOG("adding item '%s'...", it->lbl);
-
-            // based on _ZN23SelectionMenuController18createMenuTextItemEP7QWidgetRK7QString
-            // (also see _ZN28AbstractNickelMenuController18createMenuTextItemEP5QMenuRK7QStringbbS4_, which seems to do the gestures itself instead of calling registerForTapGestures)
-
-            MenuTextItem *mti = reinterpret_cast<MenuTextItem*>(calloc(1, 256)); // about 3x larger than the 15505 size (92)
-            if (!it) {
-                NM_LOG("failed to allocate memory for config item");
-                menu->deleteLater();
-                ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Failed to allocate memory for menu item."));
+        if (nm_opt_int("menu_main_15505_direct", 0)) {
+            QVector<nm_menu_item_t*> items = nm_menu_visible(NM_MENU_LOCATION(main), 0);
+            if (items.size() == 1 && items[0]->kind == NM_MENU_ITEM_KIND_ACTION) {
+                NM_LOG("only one item in main menu, running it directly");
+                nm_menu_item_do(items[0], NULL, NULL);
                 return;
             }
-
-            MenuTextItem_MenuTextItem(mti, menu, false, nm_ital);
-            MenuTextItem_setText(mti, QString::fromUtf8(it->lbl));
-            // setText re-applies the item's italics, so the explicit setter is
-            // needed in addition to the constructor flag.
-            if (!nm_ital && MenuTextItem_setTextItalics)
-                MenuTextItem_setTextItalics(mti, false);
-            MenuTextItem_registerForTapGestures(mti); // this only makes the MenuTextItem::tapped signal connect so it highlights on tap, doesn't apply to the QAction::triggered below (which needs another GestureReceiver somewhere)
-
-            // based on _ZN22AbstractMenuController12createActionEP5QMenuP7QWidgetbbb
-
-            QWidgetAction *ac = new QWidgetAction(menu);
-            ac->setDefaultWidget(mti);
-            ac->setEnabled(true);
-
-            menu->addAction(ac);
-
-            QWidget::connect(ac, &QAction::triggered, menu, &QMenu::hide);
-
-            if (i != items_n-1) {
-                // Stock popovers draw full-width dividers with Nickel's own
-                // separator action (an 8-byte QAction subclass, same pattern as
-                // the pre-15505 main menu above); QMenu::addSeparator() insets
-                // the line from the popover edges.
-                QAction *nm_sep = nullptr;
-                if (nm_fsep && LightMenuSeparator_LightMenuSeparator) {
-                    nm_sep = reinterpret_cast<QAction*>(calloc(1, 32)); // it's actually 8 as of 14622, but better to be safe
-                    if (nm_sep) {
-                        LightMenuSeparator_LightMenuSeparator(nm_sep, menu);
-                        menu->addAction(nm_sep);
-                    }
-                }
-                if (!nm_sep)
-                    menu->addSeparator();
-            }
-
-            // shim so we don't need to deal with GestureReceiver directly like _ZN28AbstractNickelMenuController18createMenuTextItemEP5QMenuRK7QStringbbS4_ does
-            // (similar to _ZN23SelectionMenuController11addMenuItemEP17SelectionMenuViewP12MenuTextItemPKc)
-
-            if (!QWidget::connect(mti, SIGNAL(tapped(bool)), ac, SIGNAL(triggered()))) {
-                NM_LOG("could not handle touch events for menu item (connection of SIGNAL(tapped(bool)) on MenuTextItem to SIGNAL(triggered()) on QWidgetAction failed)");
-                menu->deleteLater();
-                ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Could not attach touch event handlers to menu item (this is a bug)."));
-                return;
-            }
-
-            // event handler
-
-            QObject::connect(ac, &QAction::triggered, [it](bool) {
-                NM_LOG("item '%s' pressed...", it->lbl);
-                nm_menu_item_do(it, NULL, NULL);
-                NM_LOG("done");
-            }); // note: we're capturing by value, i.e. the pointer to the global variable, rather then the stack variable, so this is safe
         }
 
-        NM_LOG("showing menu");
-
-        QWidget::connect(menu, &QMenu::aboutToHide, menu, &QWidget::deleteLater);
-
-        // Enable the native popover caret when requested. paintEvent only calls
-        // drawDecoration if showDecoration(true) was set, and the caret needs a
-        // target to aim at — so both are required. setDecorationPosition picks
-        // the edge (0=top, 1=right, 2=left, 3=bottom, 5=none).
-        if (nm_caret && NickelTouchMenu_showDecoration && NickelTouchMenu_setTargetRect) {
-            NickelTouchMenu_showDecoration(menu, true);
-            if (NickelTouchMenu_setDecorationPosition)
-                NickelTouchMenu_setDecorationPosition(menu, nm_deco);
-            QRect nm_tgt(btn->mapToGlobal(QPoint(0, 0)), btn->size());
-            NickelTouchMenu_setTargetRect(menu, nm_tgt);
-            // The caret aims at this global point (stored at +0x4c; drawDecoration
-            // maps it into parent coords and adds half the target rect's width
-            // itself), so pass the target's top-left, NOT its centre. caret_dx/_dy
-            // allow config-only nudging of the anchor.
-            if (NickelTouchMenu_setDecorationPositionOffset) {
-                const char *nm_cdx_s = nm_global_config_experimental("menu_main_15505_caret_dx");
-                const char *nm_cdy_s = nm_global_config_experimental("menu_main_15505_caret_dy");
-                int nm_cdx = nm_cdx_s ? (int) strtol(nm_cdx_s, nullptr, 10) : 0;
-                int nm_cdy = nm_cdy_s ? (int) strtol(nm_cdy_s, nullptr, 10) : 0;
-                QPoint nm_anchor = nm_tgt.topLeft() + QPoint(nm_cdx, nm_cdy);
-                NickelTouchMenu_setDecorationPositionOffset(menu, nm_anchor);
-            }
-            NM_LOG("enabled menu caret (edge=%d)", nm_deco);
-        }
-
-        // Optional fixed popover width (pixels). Default (unset/0) keeps the
-        // stock behaviour: auto-sized to the widest menu item.
-        const char *nm_w_s = nm_global_config_experimental("menu_main_15505_width");
-        int nm_w = nm_w_s ? (int) strtol(nm_w_s, nullptr, 10) : 0;
-        if (nm_w > 0)
-            menu->setFixedWidth(nm_w);
-
-        menu->ensurePolished();
-        menu->popup(btn->mapToGlobal(btn->geometry().topRight() - QPoint(0, menu->sizeHint().height())));
-        // Apply the configured nudge AFTER popup(): popup()'s screen-fit
-        // clamping repositions the menu (the stock popup point is far
-        // off-screen right, so the clamp engages every time), which would
-        // swallow any pre-popup offset. Post-popup move() makes the offsets
-        // relative to the on-screen position the menu actually landed at.
-        if (nm_offx || nm_offy) {
-            menu->move(menu->pos() + QPoint(nm_offx, nm_offy));
-            NM_LOG("nudged menu by (%d,%d)", nm_offx, nm_offy);
-        }
-        // Stretch the separator widgets to the popover's full width. The menu
-        // lays out every action (items and separators alike) inset from the
-        // edges, so even Nickel's native separator renders with side gaps; the
-        // stock popovers draw their dividers edge-to-edge. Done after popup()
-        // so the layout has already assigned geometry (the menu is rebuilt on
-        // every open, so this re-applies each time).
-        if (nm_fsep) {
-            // The widget's true edge sits outside the painted frame, so a
-            // separate inset (pixels from each edge) lines the dividers up
-            // with the visible border. Default 0 = the widget's full width.
-            const char *nm_si_s = nm_global_config_experimental("menu_main_15505_separator_inset");
-            int nm_si = nm_si_s ? (int) strtol(nm_si_s, nullptr, 10) : 0;
-            int nm_fixed = 0;
-            for (QAction *nm_a : menu->actions()) {
-                if (!nm_a->isSeparator())
-                    continue;
-                QWidgetAction *nm_wa = qobject_cast<QWidgetAction*>(nm_a);
-                QWidget *nm_w = nm_wa ? nm_wa->defaultWidget() : nullptr;
-                if (nm_w) {
-                    QRect nm_g = nm_w->geometry();
-                    nm_w->setGeometry(nm_si, nm_g.y(), menu->width() - 2*nm_si, nm_g.height());
-                    nm_fixed++;
-                }
-            }
-            if (!nm_fixed) {
-                // The separator action may create its widget via
-                // QWidgetAction::createWidget() rather than setDefaultWidget();
-                // catch those as direct children by class name.
-                for (QWidget *nm_w : menu->findChildren<QWidget*>()) {
-                    if (strcmp(nm_w->metaObject()->className(), "LightMenuSeparator") != 0)
-                        continue;
-                    QRect nm_g = nm_w->geometry();
-                    nm_w->setGeometry(nm_si, nm_g.y(), menu->width() - 2*nm_si, nm_g.height());
-                    nm_fixed++;
-                }
-            }
-            NM_LOG("stretched %d separators (inset=%d)", nm_fixed, nm_si);
-        }
+        nm_popup_show(btn, nullptr, 0, NM_MENU_LOCATION(main), 0);
     });
 
     bl->addWidget(btn, 1);
     _this->ensurePolished();
 
     NM_LOG("Added button.");
+}
+
+static void nm_later(int msec, std::function<void()> fn) {
+    // note: Qt 5.2 doesn't support QTimer::singleShot with functors
+    QTimer *t = new QTimer(QCoreApplication::instance());
+    t->setSingleShot(true);
+    QObject::connect(t, &QTimer::timeout, [t, fn] {
+        t->deleteLater();
+        fn();
+    });
+    t->start(msec);
+}
+
+static int nm_opt_int(const char *key, int def) {
+    const char *v = nm_global_config_experimental(key);
+    if (!v)
+        return def;
+    char *end;
+    long n = strtol(v, &end, 10);
+    if (!*v || *end) {
+        NM_LOG("invalid integer '%s' for experimental option '%s', using default", v, key);
+        return def;
+    }
+    return static_cast<int>(n);
+}
+
+static QString nm_menu_item_label(nm_menu_item_t *it) {
+    QString lbl = QString::fromUtf8(it->lbl);
+    return it->kind == NM_MENU_ITEM_KIND_SUBMENU
+        ? lbl + QStringLiteral(" >") // the stock menus do it like this too (e.g. "Search >")
+        : lbl;
+}
+
+static QVector<nm_menu_item_t*> nm_menu_visible(nm_menu_location_t loc, int parent) {
+    QVector<nm_menu_item_t*> res;
+
+    size_t items_n;
+    nm_menu_item_t **items = nm_global_config_items(&items_n);
+    if (!items) {
+        NM_LOG("items is NULL (either the config hasn't been parsed yet or there was a memory allocation error)");
+        return res;
+    }
+
+    auto is_sep = [](nm_menu_item_t *it) {
+        return it->kind == NM_MENU_ITEM_KIND_SEPARATOR && !*it->lbl;
+    };
+    for (size_t i = 0; i < items_n; i++) {
+        nm_menu_item_t *it = items[i];
+        if (it->loc != loc || it->parent != parent)
+            continue;
+        if (is_sep(it) && (res.isEmpty() || is_sep(res.last())))
+            continue;
+        res.append(it);
+    }
+    if (!res.isEmpty() && is_sep(res.last()))
+        res.removeLast();
+    return res;
+}
+
+static int nm_menu_item_state(nm_menu_item_t *it) {
+    if (it->kind != NM_MENU_ITEM_KIND_ACTION || !it->action || !nm_opt_int("menu_show_state", 0))
+        return -1;
+    return nm_action_state(it->action->act, it->action->arg);
+}
+
+static void nm_menu_align(QMenu *menu) {
+    // Every MenuTextItem has this (see Ui_MenuTextItem::setupUi), but the
+    // constructor hides it if checkable is false. It contains the check mark and
+    // an empty widget with the same width, and only one is visible at a time.
+    for (QWidget *w : menu->findChildren<QWidget*>(QStringLiteral("checkPlaceHolderContainer")))
+        w->show();
+}
+
+static void nm_submenu_show(QMenu *pmenu, QWidget *item, nm_menu_item_t *it) {
+    QPointer<QMenu> pm(pmenu);
+    int y = item->mapToGlobal(QPoint(0, 0)).y();
+    nm_menu_location_t loc = it->loc;
+    int submenu = it->submenu;
+    int rev = nm_global_config_revision();
+    nm_later(0, [pm, y, loc, submenu, rev] {
+        if (rev != nm_global_config_revision() || !pm || !pm->isVisible()) {
+            NM_LOG("config changed or menu closed, not showing submenu");
+            return;
+        }
+        nm_popup_show(nullptr, pm.data(), y, loc, submenu);
+    });
+}
+
+static void nm_popup_show(QWidget *btn, QMenu *pmenu, int y, nm_menu_location_t loc, int parent) {
+    // there should only be one submenu open at a time
+    static QPointer<QMenu> cur;
+    if (pmenu && cur)
+        cur->hide();
+
+    if (!NickelTouchMenu_NickelTouchMenu || !MenuTextItem_MenuTextItem || !MenuTextItem_setText || !MenuTextItem_registerForTapGestures) {
+        NM_LOG("could not find required NickelTouchMenu and MenuTextItem symbols for generating menu");
+        ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Could not find required NickelTouchMenu and MenuTextItem symbols for generating menu (this is a bug)."));
+        return;
+    }
+
+    NM_LOG("building menu");
+
+    QVector<nm_menu_item_t*> items = nm_menu_visible(loc, parent);
+    bool native = nm_global_config_experimental("menu_main_15505_style") && !strcmp(nm_global_config_experimental("menu_main_15505_style"), "native");
+
+    NickelTouchMenu *menu = reinterpret_cast<NickelTouchMenu*>(calloc(1, 512)); // about 3x larger than the largest menu I've seen in 15505 (most inherit from NickelTouchMenu) to be on the safe side
+    if (!menu) {
+        NM_LOG("failed to allocate memory for menu");
+        ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Failed to allocate memory for menu."));
+        return;
+    }
+
+    // Appearance options for the from-scratch main-menu popover. Defaults
+    // preserve the stock appearance, so all of these are no-ops unless set.
+    // `decoration` is the DecorationPosition enum Nickel draws its native
+    // popover caret with (the caret itself is gated on `caret`, since it
+    // also needs a parent and a target rect — see below); offset_x/_y nudge
+    // the popup, e.g. to add a screen-edge margin.
+    // The native style only changes the defaults.
+    int  nm_deco  = nm_opt_int("menu_main_15505_decoration", 3);
+    int  nm_offx  = nm_opt_int("menu_main_15505_offset_x", native && btn ? -btn->window()->width() / 50 : 0);
+    int  nm_offy  = nm_opt_int("menu_main_15505_offset_y", 0);
+    bool nm_caret = btn && nm_opt_int("menu_main_15505_caret", native);
+    bool nm_fsep  = nm_opt_int("menu_main_15505_flush_separators", native);
+    bool nm_ital  = nm_opt_int("menu_main_15505_italic", !native); // stock items are italic
+
+    // The caret (drawDecoration) hard-requires a parent widget: its first
+    // check is `if (!d->parent) return`, and it maps the caret anchor point
+    // via parent->mapFromGlobal(). Parent to the top-level window (global ≈
+    // window coords). Without the caret, keep the stock nullptr parent.
+    // For submenus, TouchMenu needs the parent to be the other menu to handle
+    // taps outside of it correctly (see TouchMenu::closeParentMenus).
+    QWidget *nm_parent = nm_caret ? btn->window() : pmenu;
+    NickelTouchMenu_NickelTouchMenu(menu, nm_parent, nm_deco);
+
+    bool checks = false;
+    for (int i = 0; i < items.size(); i++) {
+        nm_menu_item_t *it = items[i];
+
+        NM_LOG("adding item '%s'...", it->lbl);
+
+        bool title = it->kind == NM_MENU_ITEM_KIND_SEPARATOR;
+        if (title && !*it->lbl) {
+            QAction *sep = BoldMenuSeparator_BoldMenuSeparator ? reinterpret_cast<QAction*>(calloc(1, 32)) : nullptr; // see below
+            if (sep) {
+                BoldMenuSeparator_BoldMenuSeparator(sep, menu);
+                menu->addAction(sep);
+            } else {
+                menu->addSeparator();
+            }
+            continue;
+        }
+
+        int state = nm_menu_item_state(it);
+        checks |= state != -1;
+
+        // based on _ZN23SelectionMenuController18createMenuTextItemEP7QWidgetRK7QString
+        // (also see _ZN28AbstractNickelMenuController18createMenuTextItemEP5QMenuRK7QStringbbS4_, which seems to do the gestures itself instead of calling registerForTapGestures)
+
+        MenuTextItem *mti = reinterpret_cast<MenuTextItem*>(calloc(1, 256)); // about 3x larger than the 15505 size (92)
+        if (!mti) {
+            NM_LOG("failed to allocate memory for config item");
+            menu->deleteLater();
+            ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Failed to allocate memory for menu item."));
+            return;
+        }
+
+        MenuTextItem_MenuTextItem(mti, menu, state != -1, nm_ital);
+        MenuTextItem_setText(mti, nm_menu_item_label(it));
+        // setText re-applies the item's italics, so the explicit setter is
+        // needed in addition to the constructor flag.
+        if (!nm_ital && MenuTextItem_setTextItalics)
+            MenuTextItem_setTextItalics(mti, false);
+        if (state != -1 && MenuTextItem_setSelected)
+            MenuTextItem_setSelected(mti, state);
+        if (!title)
+            MenuTextItem_registerForTapGestures(mti); // this only makes the MenuTextItem::tapped signal connect so it highlights on tap, doesn't apply to the QAction::triggered below (which needs another GestureReceiver somewhere)
+
+        // based on _ZN22AbstractMenuController12createActionEP5QMenuP7QWidgetbbb
+
+        QWidgetAction *ac = new QWidgetAction(menu);
+        ac->setDefaultWidget(mti);
+        ac->setEnabled(!title);
+
+        menu->addAction(ac);
+
+        if (it->kind != NM_MENU_ITEM_KIND_SUBMENU) {
+            QWidget::connect(ac, &QAction::triggered, menu, &QMenu::hide);
+            if (pmenu)
+                QWidget::connect(ac, &QAction::triggered, pmenu, &QMenu::hide);
+        }
+
+        if (i != items.size()-1 && !(items[i+1]->kind == NM_MENU_ITEM_KIND_SEPARATOR && !*items[i+1]->lbl)) {
+            // Stock popovers draw full-width dividers with Nickel's own
+            // separator action (an 8-byte QAction subclass, same pattern as
+            // the pre-15505 main menu above); QMenu::addSeparator() insets
+            // the line from the popover edges.
+            QAction *nm_sep = nullptr;
+            if (nm_fsep && LightMenuSeparator_LightMenuSeparator) {
+                nm_sep = reinterpret_cast<QAction*>(calloc(1, 32)); // it's actually 8 as of 14622, but better to be safe
+                if (nm_sep) {
+                    LightMenuSeparator_LightMenuSeparator(nm_sep, menu);
+                    menu->addAction(nm_sep);
+                }
+            }
+            if (!nm_sep)
+                menu->addSeparator();
+        }
+
+        if (title)
+            continue;
+
+        // shim so we don't need to deal with GestureReceiver directly like _ZN28AbstractNickelMenuController18createMenuTextItemEP5QMenuRK7QStringbbS4_ does
+        // (similar to _ZN23SelectionMenuController11addMenuItemEP17SelectionMenuViewP12MenuTextItemPKc)
+
+        if (!QWidget::connect(mti, SIGNAL(tapped(bool)), ac, SIGNAL(triggered()))) {
+            NM_LOG("could not handle touch events for menu item (connection of SIGNAL(tapped(bool)) on MenuTextItem to SIGNAL(triggered()) on QWidgetAction failed)");
+            menu->deleteLater();
+            ConfirmationDialogFactory_showOKDialog(QLatin1String("NickelMenu"), QLatin1String("Could not attach touch event handlers to menu item (this is a bug)."));
+            return;
+        }
+
+        // event handler
+
+        QObject::connect(ac, &QAction::triggered, [it, menu, mti](bool) { // note: the action is a child of the menu, so the menu and mti will still exist
+            NM_LOG("item '%s' pressed...", it->lbl);
+            if (it->kind == NM_MENU_ITEM_KIND_SUBMENU)
+                nm_submenu_show(menu, mti, it);
+            else
+                nm_menu_item_do(it, NULL, NULL);
+            NM_LOG("done");
+        }); // note: we're capturing by value, i.e. the pointer to the global variable, rather then the stack variable, so this is safe
+    }
+
+    if (checks)
+        nm_menu_align(menu);
+
+    NM_LOG("showing menu");
+
+    QWidget::connect(menu, &QMenu::aboutToHide, menu, &QWidget::deleteLater);
+    if (pmenu) {
+        QWidget::connect(pmenu, &QMenu::aboutToHide, menu, &QMenu::hide);
+        cur = menu;
+    }
+
+    // Use the active icon while the menu is open. The tab bar could be deleted
+    // before the menu is closed.
+    if (btn && MainNavButton_setActive) {
+        QPointer<QWidget> pbtn(btn);
+        QWidget::connect(menu, &QMenu::aboutToHide, [pbtn] {
+            if (pbtn)
+                MainNavButton_setActive(pbtn.data(), false);
+        });
+        MainNavButton_setActive(btn, true);
+    }
+
+    // Enable the native popover caret when requested. paintEvent only calls
+    // drawDecoration if showDecoration(true) was set, and the caret needs a
+    // target to aim at — so both are required. setDecorationPosition picks
+    // the edge (0=top, 1=right, 2=left, 3=bottom, 5=none).
+    if (nm_caret && NickelTouchMenu_showDecoration && NickelTouchMenu_setTargetRect) {
+        NickelTouchMenu_showDecoration(menu, true);
+        if (NickelTouchMenu_setDecorationPosition)
+            NickelTouchMenu_setDecorationPosition(menu, nm_deco);
+        QRect nm_tgt(btn->mapToGlobal(QPoint(0, 0)), btn->size());
+        NickelTouchMenu_setTargetRect(menu, nm_tgt);
+        // The caret aims at this global point (stored at +0x4c; drawDecoration
+        // maps it into parent coords and adds half the target rect's width
+        // itself), so pass the target's top-left, NOT its centre. caret_dx/_dy
+        // allow config-only nudging of the anchor.
+        if (NickelTouchMenu_setDecorationPositionOffset) {
+            int nm_cdx = nm_opt_int("menu_main_15505_caret_dx", 0);
+            int nm_cdy = nm_opt_int("menu_main_15505_caret_dy", 0);
+            QPoint nm_anchor = nm_tgt.topLeft() + QPoint(nm_cdx, nm_cdy);
+            NickelTouchMenu_setDecorationPositionOffset(menu, nm_anchor);
+        }
+        NM_LOG("enabled menu caret (edge=%d)", nm_deco);
+    }
+
+    // Optional fixed popover width (pixels). Default (unset/0) keeps the
+    // stock behaviour: auto-sized to the widest menu item.
+    int nm_w = nm_opt_int("menu_main_15505_width", 0);
+    if (nm_w > 0)
+        menu->setFixedWidth(nm_w);
+
+    menu->ensurePolished();
+    menu->popup(btn
+        ? btn->mapToGlobal(btn->geometry().topRight() - QPoint(0, menu->sizeHint().height()))
+        : QPoint(pmenu->x(), y));
+    // Show submenus beside the other one, on the side with more space. They will
+    // overlap if there isn't enough of it.
+    if (pmenu) {
+        QRect scr = QApplication::desktop()->screenGeometry(pmenu);
+        QRect pg = pmenu->geometry();
+        int x = pg.left() - scr.left() >= scr.right() - pg.right()
+            ? pg.left() - menu->width()
+            : pg.right() + 1;
+        menu->move(
+            qMax(scr.left(), qMin(x, scr.right() + 1 - menu->width())),
+            qMax(scr.top(), qMin(y, qMax(pg.bottom(), y + 1) + 1 - menu->height()))
+        );
+    }
+    // Apply the configured nudge AFTER popup(): popup()'s screen-fit
+    // clamping repositions the menu (the stock popup point is far
+    // off-screen right, so the clamp engages every time), which would
+    // swallow any pre-popup offset. Post-popup move() makes the offsets
+    // relative to the on-screen position the menu actually landed at.
+    if (btn && (nm_offx || nm_offy)) {
+        menu->move(menu->pos() + QPoint(nm_offx, nm_offy));
+        NM_LOG("nudged menu by (%d,%d)", nm_offx, nm_offy);
+    }
+    // Stretch the separator widgets to the popover's full width. The menu
+    // lays out every action (items and separators alike) inset from the
+    // edges, so even Nickel's native separator renders with side gaps; the
+    // stock popovers draw their dividers edge-to-edge. Done after popup()
+    // so the layout has already assigned geometry (the menu is rebuilt on
+    // every open, so this re-applies each time).
+    if (nm_fsep) {
+        // The widget's true edge sits outside the painted frame, so a
+        // separate inset (pixels from each edge) lines the dividers up
+        // with the visible border. Default 0 = the widget's full width.
+        int nm_si = nm_opt_int("menu_main_15505_separator_inset", 0);
+        int nm_fixed = 0;
+        for (QAction *nm_a : menu->actions()) {
+            if (!nm_a->isSeparator())
+                continue;
+            QWidgetAction *nm_wa = qobject_cast<QWidgetAction*>(nm_a);
+            QWidget *nm_w = nm_wa ? nm_wa->defaultWidget() : nullptr;
+            if (nm_w) {
+                QRect nm_g = nm_w->geometry();
+                nm_w->setGeometry(nm_si, nm_g.y(), menu->width() - 2*nm_si, nm_g.height());
+                nm_fixed++;
+            }
+        }
+        if (!nm_fixed) {
+            // The separator action may create its widget via
+            // QWidgetAction::createWidget() rather than setDefaultWidget();
+            // catch those as direct children by class name.
+            for (QWidget *nm_w : menu->findChildren<QWidget*>()) {
+                if (strcmp(nm_w->metaObject()->className(), "LightMenuSeparator") != 0)
+                    continue;
+                QRect nm_g = nm_w->geometry();
+                nm_w->setGeometry(nm_si, nm_g.y(), menu->width() - 2*nm_si, nm_g.height());
+                nm_fixed++;
+            }
+        }
+        NM_LOG("stretched %d separators (inset=%d)", nm_fixed, nm_si);
+    }
+}
+
+// the on_boot items could cause a boot loop if they crash nickel after the
+// failsafe is disarmed, so this file exists while they are running, and they are
+// skipped if it already exists
+#define NM_BOOT_FLAG NM_CONFIG_DIR "/.boot_pending"
+#define NM_BOOT_DELAY_MS 30000
+#define NM_BOOT_CLEAR_MS 60000
+
+static bool nm_events_has(nm_menu_location_t loc) {
+    size_t items_n;
+    nm_menu_item_t **items = nm_global_config_items(&items_n);
+    for (size_t i = 0; items && i < items_n; i++)
+        if (items[i]->loc == loc)
+            return true;
+    return false;
+}
+
+static void nm_events_run(nm_menu_location_t loc, bool silent) {
+    // note: we don't update the config here since there may be an open menu
+    // which uses the current items
+    size_t items_n;
+    nm_menu_item_t **items = nm_global_config_items(&items_n);
+    for (size_t i = 0; items && i < items_n; i++) {
+        if (items[i]->loc != loc)
+            continue;
+        NM_LOG("event %d: running '%s'", loc, items[i]->lbl);
+        nm_menu_item_do(items[i], NULL, NULL, silent);
+    }
+}
+
+static void nm_events_boot() {
+    if (!access(NM_BOOT_FLAG, F_OK)) {
+        NM_LOG("event: nickel didn't stay running after the on_boot items were run the last time, skipping them");
+        unlink(NM_BOOT_FLAG);
+        if (MainWindowController *mwc = MainWindowController_sharedInstance())
+            MainWindowController_toast(mwc, QStringLiteral("NickelMenu: skipped on_boot items"), QStringLiteral("The last startup was interrupted."), 3000);
+        return;
+    }
+
+    int fd = open(NM_BOOT_FLAG, O_CREAT|O_WRONLY|O_CLOEXEC, 0644);
+    if (fd == -1) {
+        NM_LOG("event: could not create boot flag, not running on_boot items: %m");
+        return;
+    }
+    fsync(fd);
+    close(fd);
+    sync(); // the directory entry needs to be written too
+
+    nm_later(NM_BOOT_CLEAR_MS, [] {
+        if (unlink(NM_BOOT_FLAG))
+            NM_LOG("event: could not remove boot flag: %m");
+    });
+    nm_events_run(NM_MENU_LOCATION(on_boot), false);
+}
+
+static void nm_events_connect(QObject *obj, const char *signal, std::function<void()> fn) {
+    QPushButton *sh = new QPushButton(); // HACK: see the one in _nm_menu_hook2
+    sh->setVisible(false);
+    if (!QObject::connect(obj, signal, sh, SIGNAL(pressed()))) {
+        NM_LOG("event: could not connect to signal %s", signal);
+        delete sh;
+        return;
+    }
+    QObject::connect(sh, &QPushButton::pressed, fn);
+}
+
+// NMKeyFilter handles the key items. It doesn't need Q_OBJECT since it doesn't
+// have any signals or slots.
+class NMKeyFilter : public QObject {
+public:
+    explicit NMKeyFilter(QObject *parent) : QObject(parent) {}
+
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override {
+        if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
+            return QObject::eventFilter(obj, event);
+
+        QKeyEvent *ke = static_cast<QKeyEvent*>(event);
+        bool press = event->type() == QEvent::KeyPress && !ke->isAutoRepeat();
+
+        size_t items_n;
+        nm_menu_item_t **items = nm_global_config_items(&items_n);
+        for (size_t i = 0; items && i < items_n; i++) {
+            if (items[i]->loc != NM_MENU_LOCATION(key) || strtol(items[i]->lbl, NULL, 0) != ke->key())
+                continue;
+            if (press) {
+                int rev = nm_global_config_revision();
+                nm_menu_item_t *it = items[i];
+                nm_later(0, [it, rev] {
+                    if (rev == nm_global_config_revision())
+                        nm_menu_item_do(it, NULL, NULL);
+                });
+            }
+            return true;
+        }
+
+        if (press && nm_opt_int("key_show", 0) && ke->key() != last) {
+            last = ke->key();
+            if (MainWindowController *mwc = MainWindowController_sharedInstance())
+                MainWindowController_toast(mwc, QStringLiteral("Key code: 0x%1").arg(ke->key(), 0, 16), QStringLiteral(""), 1500);
+        }
+        return QObject::eventFilter(obj, event);
+    }
+
+private:
+    int last = 0; // the event may be filtered multiple times
+};
+
+static void nm_events_setup() {
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+
+    if (nm_events_has(NM_MENU_LOCATION(key)) || nm_opt_int("key_show", 0)) {
+        NM_LOG("event: installing key filter");
+        QCoreApplication::instance()->installEventFilter(new NMKeyFilter(QCoreApplication::instance()));
+    }
+
+    if (nm_events_has(NM_MENU_LOCATION(on_boot)))
+        nm_later(NM_BOOT_DELAY_MS, nm_events_boot);
+
+    if (nm_events_has(NM_MENU_LOCATION(on_wake)) || nm_events_has(NM_MENU_LOCATION(on_sleep))) {
+        nm_later(NM_BOOT_DELAY_MS, [] {
+            //libnickel 4.13.12638 * _ZN22N3PowerWorkflowManager14sharedInstanceEv
+            QObject *(*N3PowerWorkflowManager_sharedInstance)();
+            reinterpret_cast<void*&>(N3PowerWorkflowManager_sharedInstance) = dlsym(RTLD_DEFAULT, "_ZN22N3PowerWorkflowManager14sharedInstanceEv");
+            QObject *pwm = N3PowerWorkflowManager_sharedInstance ? N3PowerWorkflowManager_sharedInstance() : nullptr;
+            if (!pwm) {
+                NM_LOG("event: could not get N3PowerWorkflowManager, on_wake and on_sleep will not work");
+                return;
+            }
+            //libnickel 4.23.15505 * _ZN22N3PowerWorkflowManager12aboutToSleepEv
+            nm_events_connect(pwm, SIGNAL(aboutToSleep()), [] {
+                nm_events_run(NM_MENU_LOCATION(on_sleep), true); // don't draw over the sleep screen
+            });
+            //libnickel 4.23.15505 * _ZN22N3PowerWorkflowManager16resumedFromSleepEv
+            nm_events_connect(pwm, SIGNAL(resumedFromSleep()), [] {
+                nm_events_run(NM_MENU_LOCATION(on_wake), false);
+            });
+        });
+    }
 }
 
 // _nm_menu_hook4_item gets/sets the current menu item. It must only be called
@@ -645,10 +1028,17 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook3(SelectionM
         return;
     }
 
+    // The search sub-menu starts with an item to go back to the main one. It isn't
+    // there if the sub-menu is the only menu (i.e., for articles and previews).
+    if (!strcmp(slot, "1showMainOptions()")) //libnickel 4.20.14622 * _ZN23SelectionMenuController15showMainOptionsEv
+        smv->setProperty("nm_search_submenu", true);
+
     // this is important for another reason other than positioning: it only displays if Volume::canSearch()
     nm_menu_location_t loc;
     if (!strcmp(slot, "1showSearchOptions()")) //libnickel 4.20.14622 * _ZN23SelectionMenuController17showSearchOptionsEv
         loc = NM_MENU_LOCATION(selection);
+    else if (!strcmp(slot, "1onSearchInBook()") && smv->property("nm_search_submenu").toBool())
+        return; // the items are already in the main one (which will never have this slot if there is a sub-menu)
     else if (!strcmp(slot, "1onSearchInBook()")) //libnickel 4.20.14601 * _ZN23SelectionMenuController14onSearchInBookEv
         loc = NM_MENU_LOCATION(selection); // this one is shown instead if parental controls are enabled
     else if (!strcmp(slot, "2lookupWeb()")) //libnickel 4.20.14622 4.30.18838 _ZN23SelectionMenuController9lookupWebEv
@@ -687,7 +1077,7 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook3(SelectionM
         // based on _ZN23SelectionMenuController18createMenuTextItemEP7QWidgetRK7QString
 
         MenuTextItem *mti = reinterpret_cast<MenuTextItem*>(calloc(1, 256)); // about 3x larger than the 15505 size (92)
-        if (!it) {
+        if (!mti) {
             NM_LOG("failed to allocate memory for config item");
             return;
         }
@@ -716,77 +1106,46 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook3(SelectionM
     }
 }
 
-typedef struct {
-    QString const& selection;
-} nm_selmenu_argtransform_data_t;
+// nm_selmenu_extra gets the substitutions for the book which is currently open.
+static bool nm_selmenu_extra(char c, QString *out) {
+    NM_CHECK(false, MainWindowController_viewWithObjectName, "could not dlsym MainWindowController::viewWithObjectName");
+    MainWindowController *mwc = MainWindowController_sharedInstance();
+    NM_CHECK(false, mwc, "could not get shared main window controller pointer");
+    ReadingView *rv = MainWindowController_viewWithObjectName(mwc, QStringLiteral("ReadingView"));
+    NM_CHECK(false, rv && rv->inherits("ReadingView"), "could not get the current book (is one open?)");
 
-char *_nm_selmenu_argtransform(void *data, const char *arg) {
-    nm_selmenu_argtransform_data_t *d = (nm_selmenu_argtransform_data_t*)(data);
-
-    QString src = QString::fromUtf8(arg), res;
-    QRegularExpression re = QRegularExpression("\\{([1])\\|([aAfnsSuwx]*)\\|([\"$%]*)\\}");
-
-    for (QStringRef x = src.midRef(0); x.length() > 0;) {
-        QRegularExpressionMatch m = re.match(x.toString());
-
-        if (!m.hasMatch()) {
-            res += x;
-            x = x.mid(x.length());
-            continue;
-        }
-
-        QString tmp;
-
-        for (int k = 0; k < m.capturedLength(1); k++) {
-            switch (m.capturedRef(1).at(k).toLatin1()) {
-            case '1': tmp = d->selection; break;
-            }
-        }
-
-        for (int k = 0; k < m.capturedLength(2); k++) {
-            switch (m.capturedRef(2).at(k).toLatin1()) {
-            case 'a': tmp = tmp.toLower(); break;
-            case 'A': tmp = tmp.toUpper(); break;
-            case 'f': tmp = tmp.split(QRegularExpression("\\s")).first(); break;
-            case 'n': tmp = tmp.remove(QRegularExpression("[^0-9a-zA-Z]")); break;
-            case 's': tmp = tmp.trimmed(); break;
-            case 'S': tmp = tmp.simplified(); break;
-            case 'u': if (tmp.length() == 0) { nm_err_set("argtransform: empty substitution result for %s", qPrintable(m.capturedRef(0).toString())); return NULL; }; break;
-            case 'w': tmp = tmp.remove(QRegularExpression("\\s")); break;
-            case 'x': tmp = tmp.replace(QRegularExpression("\\s"), "_"); break;
-            }
-        }
-
-        for (int k = 0; k < m.capturedLength(3); k++) {
-            switch (m.capturedRef(3).at(k).toLatin1()) {
-            case '"':
-                tmp = tmp
-                    .replace("\"", "\\\"")
-                    .replace("\n", "\\n")
-                    .replace("\b", "\\b")
-                    .replace("\t", "\\t")
-                    .replace("\f", "\\f")
-                    .replace("\r", "\\r")
-                    .replace("\\", "\\\\");
-                break;
-            case '$':
-                tmp = tmp.replace("'", "'\"'\"'");
-                break;
-            case '%':
-                tmp = QUrl::toPercentEncoding(tmp);
-                break;
-            }
-        }
-
-        res += x.left(m.capturedStart());
-        res += tmp;
-        x = x.mid(m.capturedEnd());
+    if (c == '2') {
+        NM_CHECK(false, ReadingView_getChapterTitle, "could not dlsym ReadingView::getChapterTitle");
+        *out = ReadingView_getChapterTitle(rv);
+        return true;
     }
 
-    char *x = strdup(res.toUtf8().data());
-    if (!x)
-        nm_err_set("argtransform: could not allocate memory: %m");
-    return x;
+    // Before 15875, getVolume returned a copy instead of a reference, so calling
+    // it like this would overwrite the view. The symbol is the same, so check for
+    // the function which only returns the address of a field:
+    //     push {r7}; adds r0, #offset; add r7, sp, #0; mov sp, r7; ldr r7, [sp], #4; bx lr
+    NM_CHECK(false, ReadingView_getVolume, "could not dlsym ReadingView::getVolume");
+    static const unsigned char code[] = {0x80, 0xb4, 0x00, 0x30, 0x00, 0xaf, 0xbd, 0x46, 0x5d, 0xf8, 0x04, 0x7b, 0x70, 0x47};
+    const unsigned char *fn = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(ReadingView_getVolume) & ~static_cast<uintptr_t>(1)); // without the thumb bit
+    for (size_t i = 0; i < sizeof(code); i++)
+        NM_CHECK(false, i == 2 || fn[i] == code[i], "book information is not supported on this firmware version");
+
+    Volume *v = ReadingView_getVolume(rv);
+    switch (c) {
+    case '3':
+        NM_CHECK(false, Content_getTitle, "could not dlsym Content::getTitle");
+        *out = Content_getTitle(v);
+        return true;
+    case '4':
+        NM_CHECK(false, Content_getAttribution, "could not dlsym Content::getAttribution");
+        *out = Content_getAttribution(v);
+        return true;
+    case '5':
+        NM_CHECK(false, Content_getId, "could not dlsym Content::getId");
+        *out = Content_getId(v);
+        return true;
+    }
+    NM_ERR_RET(false, "unknown substitution '%c'", c);
 }
 
 extern "C" __attribute__((visibility("default"))) void _nm_menu_hook4(WebSearchMixinBase *_this, QString const& selection, QString const& locale) {
@@ -802,6 +1161,7 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook4(WebSearchM
     NM_LOG("continuing execution of item %p (%s)", it, it->lbl);
     nm_selmenu_argtransform_data_t data = (nm_selmenu_argtransform_data_t){
         .selection = selection,
+        .extra     = nm_selmenu_extra,
     };
     nm_menu_item_do(it, _nm_selmenu_argtransform, (void*)(&data)); // this is safe since data will not be used after this returns
     NM_LOG("done");
@@ -820,7 +1180,7 @@ void _nm_menu_inject(void *nmc, QMenu *menu, nm_menu_location_t loc, int at) {
 
     for (auto action : menu->actions()) {
         if (action->property("nm_action") == true) {
-            if (rev_o == rev_n)
+            if (rev_o == rev_n && !nm_opt_int("menu_show_state", 0))
                 return; // already added items, menu is up to date
             menu->removeAction(action);
             delete action;
@@ -839,41 +1199,60 @@ void _nm_menu_inject(void *nmc, QMenu *menu, nm_menu_location_t loc, int at) {
 
     NM_LOG("injecting new items");
 
-    size_t items_n;
-    nm_menu_item_t **items = nm_global_config_items(&items_n);
-
-    if (!items) {
-        NM_LOG("items is NULL (either the config hasn't been parsed yet or there was a memory allocation error), not adding");
-        return;
-    }
+    QVector<nm_menu_item_t*> items = nm_menu_visible(loc, 0);
 
     // if it segfaults in createMenuTextItem, it's likely because
     // AbstractNickelMenuController is invalid, which shouldn't happen while the
     // menu which we added the signal from still can be shown... (but
     // theoretically, it's possible)
 
-    for (size_t i = 0; i < items_n; i++) {
+    bool checks = false;
+    for (int i = 0; i < items.size(); i++) {
         nm_menu_item_t *it = items[i];
-        if (it->loc != loc)
-            continue;
 
         NM_LOG("adding item '%s'...", it->lbl);
 
-        MenuTextItem* item = AbstractNickelMenuController_createMenuTextItem(nmc, menu, QString::fromUtf8(it->lbl), false, false, "");
-        QAction* action = AbstractNickelMenuController_createAction_before(before, loc, i == items_n-1, nmc, menu, item, true, true, true);
+        bool title = it->kind == NM_MENU_ITEM_KIND_SEPARATOR;
+        if (title && !*it->lbl)
+            continue; // the previous item will have a bold separator instead
 
-        QObject::connect(action, &QAction::triggered, [it](bool){
+        // in the main menu, there is also a bold separator between our items and the stock ones
+        bool last_in_group = i == items.size()-1 ? loc == NM_MENU_LOCATION(main) : (items[i+1]->kind == NM_MENU_ITEM_KIND_SEPARATOR && !*items[i+1]->lbl);
+        int state = nm_menu_item_state(it);
+        checks |= state != -1;
+
+        MenuTextItem* item = AbstractNickelMenuController_createMenuTextItem(nmc, menu, nm_menu_item_label(it), state != -1, state == 1, "");
+        QAction* action = AbstractNickelMenuController_createAction_before(before, loc, last_in_group, nmc, menu, item, !title && it->kind != NM_MENU_ITEM_KIND_SUBMENU, !title, true);
+        if (title)
+            continue;
+
+        QObject::connect(action, &QAction::triggered, [it, menu, item](bool){
             NM_LOG("item '%s' pressed...", it->lbl);
-            nm_menu_item_do(it, NULL, NULL);
+            if (it->kind == NM_MENU_ITEM_KIND_SUBMENU)
+                nm_submenu_show(menu, item, it);
+            else
+                nm_menu_item_do(it, NULL, NULL);
             NM_LOG("done");
         }); // note: we're capturing by value, i.e. the pointer to the global variable, rather then the stack variable, so this is safe
     }
+
+    if (checks)
+        nm_menu_align(menu);
 
     NM_LOG("updating config revision property");
     menu->setProperty("nm_config_rev", rev_n);
 }
 
-void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *argtransform_data) {
+void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *argtransform_data, bool silent) {
+    // cmd_output can run the event loop, so this could be called again
+    static bool running = false;
+    if (running) {
+        NM_LOG("another item is still running, ignoring");
+        return;
+    }
+    running = true;
+    nm_global_config_lock(true);
+
     const char *err = NULL;
     bool success = true;
     int skip = 0;
@@ -910,6 +1289,7 @@ void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *a
             NM_LOG("...not updating success flag (value=%d) for skip result", success);
         } else if (!(success = err == NULL)) {
             NM_LOG("...error: '%s'", err);
+            nm_action_result_free(res);
             continue;
         } else if (!res) {
             NM_LOG("...warning: you should have returned a result with type silent, not null, upon success");
@@ -919,7 +1299,7 @@ void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *a
         NM_LOG("...result: type=%d msg='%s', handling...", res->type, res->msg);
 
         MainWindowController *mwc;
-        switch (res->type) {
+        switch ((silent && res->type != NM_ACTION_RESULT_TYPE_SKIP) ? NM_ACTION_RESULT_TYPE_SILENT : res->type) {
         case NM_ACTION_RESULT_TYPE_SILENT:
             break;
         case NM_ACTION_RESULT_TYPE_MSG:
@@ -948,8 +1328,12 @@ void nm_menu_item_do(nm_menu_item_t *it, nm_argtransform_t argtransform, void *a
 
     if (err) {
         NM_LOG("last action returned error %s", err);
-        ConfirmationDialogFactory_showOKDialog(QString::fromUtf8(it->lbl), QString::fromUtf8(err));
+        if (!silent)
+            ConfirmationDialogFactory_showOKDialog(QString::fromUtf8(it->lbl), QString::fromUtf8(err));
     }
+
+    nm_global_config_lock(false);
+    running = false;
 }
 
 QAction *AbstractNickelMenuController_createAction_before(QAction *before, nm_menu_location_t loc, bool last_in_group, void *_this, QMenu *menu, QWidget *widget, bool close, bool enabled, bool separator) {
@@ -976,7 +1360,7 @@ QAction *AbstractNickelMenuController_createAction_before(QAction *before, nm_me
     if (separator) {
         // if it's the main menu, we generally want to use a custom separator
         QAction *sep;
-        if (loc == NM_MENU_LOCATION(main) && LightMenuSeparator_LightMenuSeparator && BoldMenuSeparator_BoldMenuSeparator) {
+        if ((loc == NM_MENU_LOCATION(main) || last_in_group) && LightMenuSeparator_LightMenuSeparator && BoldMenuSeparator_BoldMenuSeparator) {
             sep = reinterpret_cast<QAction*>(calloc(1, 32)); // it's actually 8 as of 14622, but better to be safe
             (last_in_group
                 ? BoldMenuSeparator_BoldMenuSeparator

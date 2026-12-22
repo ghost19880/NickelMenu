@@ -1,10 +1,12 @@
 #include <QApplication>
+#include <QEventLoop>
 #include <QProcess>
 #include <QScreen>
 #include <QShowEvent>
 #include <QString>
 #include <QStringList>
 #include <QTextDocument>
+#include <QTimer>
 #include <QUrl>
 #include <QVariant>
 #include <QWidget>
@@ -22,6 +24,7 @@
 #include <unistd.h>
 
 #include "action.h"
+#include "config.h"
 #include "util.h"
 
 // A note about Nickel dlsyms:
@@ -59,6 +62,7 @@ typedef void StatusBarView;
 typedef void MoreController;
 typedef void MainWindowController;
 typedef void BluetoothManager;
+typedef void N3SyncManager;
 
 #define NM_ACT_SYM(var, sym) reinterpret_cast<void*&>(var) = dlsym(RTLD_DEFAULT, sym)
 #define NM_ACT_XSYM(var, symb, err) do { \
@@ -127,14 +131,25 @@ NM_ACTION_(nickel_open) {
     if (dlsym(RTLD_DEFAULT, "_ZN11MainNavViewC1EP7QWidget")) {
         NM_LOG("nickel_open: detected firmware >15505 (new nav tab bar), checking special cases");
 
-        if (!strcmp(arg1, "library") && (!strcmp(arg2, "dropbox") || !strcmp(arg2, "gdrive"))) {
+        const char *more = nullptr;
+        if (!strcmp(arg1, "more")) {
+            if      (!strcmp(arg2, "settings")) more = "_ZN14MoreController8settingsEv";      //libnickel 4.23.15505 * _ZN14MoreController8settingsEv
+            else if (!strcmp(arg2, "activity")) more = "_ZN14MoreController8activityEv";      //libnickel 4.23.15505 * _ZN14MoreController8activityEv
+            else if (!strcmp(arg2, "beta"))     more = "_ZN14MoreController12betaFeaturesEv"; //libnickel 4.23.15505 * _ZN14MoreController12betaFeaturesEv
+            else if (!strcmp(arg2, "help"))     more = "_ZN14MoreController4helpEv";          //libnickel 4.23.15505 * _ZN14MoreController4helpEv
+            else NM_ERR_RET(nullptr, "unknown view '%s' (in '%s:%s')", arg2, arg1, arg2);
+        }
+
+        if (more || (!strcmp(arg1, "library") && (!strcmp(arg2, "dropbox") || !strcmp(arg2, "gdrive")))) {
             //libnickel 4.23.15505 * _ZN14MoreControllerC1Ev
             MoreController *(*MoreController__MoreController)(MoreController* _this);
             NM_ACT_XSYM(MoreController__MoreController, "_ZN14MoreControllerC1Ev", "could not dlsym MoreController::MoreController");
 
             void (*MoreController_cloud)(MoreController* _this);
 
-            if (!strcmp(arg2, "dropbox")) {
+            if (more) {
+                NM_ACT_XSYM(MoreController_cloud, more, "could not dlsym MoreController function");
+            } else if (!strcmp(arg2, "dropbox")) {
                 //libnickel 4.23.15505 * _ZN14MoreController7dropboxEv
                 NM_ACT_XSYM(MoreController_cloud, "_ZN14MoreController7dropboxEv", "could not dlsym MoreController::dropbox");
             } else {
@@ -250,14 +265,28 @@ NM_ACTION_(nickel_setting) {
         mode_toggle,
         mode_enable,
         mode_disable,
+        mode_number,
     } mode;
+    long number = 0;
 
     char *tmp1 = strdupa(arg); // strsep and strtrim will modify it
     char *arg1 = strtrim(strsep(&tmp1, ":"));
     char *arg2 = strtrim(tmp1);
     NM_CHECK(nullptr, arg2, "could not find a : in the argument");
 
-    if (!strcmp(arg1, "toggle"))
+    // it's easy to get the order wrong
+    if (!strcmp(arg2, "toggle") || !strcmp(arg2, "enable") || !strcmp(arg2, "disable")) {
+        char *tmp = arg1;
+        arg1 = arg2;
+        arg2 = tmp;
+    }
+
+    char *end;
+    if (!strcmp(arg2, "refresh_pages")) {
+        number = strtol(arg1, &end, 10);
+        NM_CHECK(nullptr, *arg1 && !*end && number >= 1 && number <= 100, "invalid number of pages '%s' for refresh_pages: expected 1-100", arg1);
+        mode = mode_number;
+    } else if (!strcmp(arg1, "toggle"))
         mode = mode_toggle;
     else if (!strcmp(arg1, "enable"))
         mode = mode_enable;
@@ -393,6 +422,62 @@ NM_ACTION_(nickel_setting) {
             QShowEvent ev;
             QApplication::sendEvent(cv, &ev);
         }
+    } else if (!strcmp(arg2, "refresh_pages") || !strcmp(arg2, "invert_page_buttons") || !strcmp(arg2, "swipe_only")) {
+        //libnickel 4.6 * _ZTV15ReadingSettings
+        void *ReadingSettings_vtable = dlsym(RTLD_DEFAULT, "_ZTV15ReadingSettings");
+        NM_CHECK(nullptr, ReadingSettings_vtable, "could not dlsym the vtable for ReadingSettings");
+        vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+
+        if (!strcmp(arg2, "refresh_pages")) {
+            //libnickel 4.23.15505 * _ZN15ReadingSettings28setNumPartialUpdatePageTurnsEj
+            void (*ReadingSettings__setNumPartialUpdatePageTurns)(Settings*, unsigned int);
+            NM_ACT_XSYM(ReadingSettings__setNumPartialUpdatePageTurns, "_ZN15ReadingSettings28setNumPartialUpdatePageTurnsEj", "could not dlsym ReadingSettings::setNumPartialUpdatePageTurns");
+
+            ReadingSettings__setNumPartialUpdatePageTurns(settings, static_cast<unsigned int>(number));
+        } else if (!strcmp(arg2, "invert_page_buttons")) {
+            //libnickel 4.23.15505 * _ZN15ReadingSettings21invertPageTurnButtonsEv
+            bool (*ReadingSettings__invertPageTurnButtons)(Settings*);
+            NM_ACT_XSYM(ReadingSettings__invertPageTurnButtons, "_ZN15ReadingSettings21invertPageTurnButtonsEv", "could not dlsym ReadingSettings::invertPageTurnButtons");
+
+            //libnickel 4.23.15505 * _ZN15ReadingSettings24setInvertPageTurnButtonsEb
+            void (*ReadingSettings__setInvertPageTurnButtons)(Settings*, bool);
+            NM_ACT_XSYM(ReadingSettings__setInvertPageTurnButtons, "_ZN15ReadingSettings24setInvertPageTurnButtonsEb", "could not dlsym ReadingSettings::setInvertPageTurnButtons");
+
+            if (mode == mode_toggle) {
+                v = ReadingSettings__invertPageTurnButtons(settings);
+                vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+            }
+            ReadingSettings__setInvertPageTurnButtons(settings, !v);
+        } else {
+            // 0 and 1 are for tapping and swiping, 2 is for swiping only
+            const QString st = QStringLiteral("pageTurnGesture");
+            if (mode == mode_toggle) {
+                v = Settings_getSetting(settings, st, QVariant(0)).toInt() == 2;
+                vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+            }
+            Settings_saveSetting(settings, st, QVariant(v ? 0 : 2), false);
+        }
+        vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+    } else if (!strcmp(arg2, "sleep_cover")) {
+        //libnickel 4.6 * _ZTV13PowerSettings
+        void *PowerSettings_vtable = dlsym(RTLD_DEFAULT, "_ZTV13PowerSettings");
+        NM_CHECK(nullptr, PowerSettings_vtable, "could not dlsym the vtable for PowerSettings");
+        vtable_ptr(settings) = vtable_target(PowerSettings_vtable);
+
+        //libnickel 4.23.15505 * _ZN13PowerSettings24getSleepAccessoryEnabledEv
+        bool (*PowerSettings__getSleepAccessoryEnabled)(Settings*);
+        NM_ACT_XSYM(PowerSettings__getSleepAccessoryEnabled, "_ZN13PowerSettings24getSleepAccessoryEnabledEv", "could not dlsym PowerSettings::getSleepAccessoryEnabled");
+
+        //libnickel 4.23.15505 * _ZN13PowerSettings24setSleepAccessoryEnabledEb
+        void (*PowerSettings__setSleepAccessoryEnabled)(Settings*, bool);
+        NM_ACT_XSYM(PowerSettings__setSleepAccessoryEnabled, "_ZN13PowerSettings24setSleepAccessoryEnabledEb", "could not dlsym PowerSettings::setSleepAccessoryEnabled");
+
+        if (mode == mode_toggle) {
+            v = PowerSettings__getSleepAccessoryEnabled(settings);
+            vtable_ptr(settings) = vtable_target(PowerSettings_vtable);
+        }
+        PowerSettings__setSleepAccessoryEnabled(settings, !v);
+        vtable_ptr(settings) = vtable_target(PowerSettings_vtable);
     } else if (!strcmp(arg2, "lockscreen")) {
         void *PowerSettings_vtable = dlsym(RTLD_DEFAULT, "_ZTV13PowerSettings");
         NM_CHECK(nullptr, PowerSettings_vtable, "could not dlsym the vtable for PowerSettings");
@@ -447,6 +532,12 @@ NM_ACTION_(nickel_setting) {
     #undef vtable_target
 
     Settings_SettingsD(settings);
+
+    if (mode == mode_number)
+        return nm_action_result_toast("set %s to %ld", arg2, number);
+
+    if (!strcmp(arg2, "screenshots") && !v)
+        return nm_action_result_toast("enabled screenshots: the power button will not work normally until they are disabled");
 
     return (strcmp(arg2, "invert") && strcmp(arg2, "dark_mode")) // invert and dark mode are obvious
         ? nm_action_result_toast("%s %s", v ? "disabled" : "enabled", arg2)
@@ -593,6 +684,21 @@ NM_ACTION_(nickel_misc) {
         NM_CHECK(nullptr, fputs(msg, nhs) >= 0, "could not write message '%s' to pipe: %m", msg);
 
         fclose(nhs);
+    } else if (!strcmp(arg, "sync")) {
+        //libnickel 4.6 * _ZN13N3SyncManager14sharedInstanceEv
+        N3SyncManager *(*N3SyncManager_sharedInstance)();
+        NM_ACT_XSYM(N3SyncManager_sharedInstance, "_ZN13N3SyncManager14sharedInstanceEv", "could not dlsym N3SyncManager::sharedInstance");
+
+        //libnickel 4.6 * _ZN13N3SyncManager4syncEv
+        void (*N3SyncManager_sync)(N3SyncManager*);
+        NM_ACT_XSYM(N3SyncManager_sync, "_ZN13N3SyncManager4syncEv", "could not dlsym N3SyncManager::sync");
+
+        N3SyncManager *sm = N3SyncManager_sharedInstance();
+        NM_CHECK(nullptr, sm, "could not get shared N3SyncManager pointer");
+
+        N3SyncManager_sync(sm);
+    } else if (!strcmp(arg, "version")) {
+        return nm_action_result_msg("NickelMenu %s", NH_VERSION);
     } else {
         NM_ERR_RET(nullptr, "unknown action '%s'", arg);
     }
@@ -615,14 +721,14 @@ NM_ACTION_(power) {
             NM_ACT_XSYM(N3PowerWorkflowManager_powerOff, "_ZN22N3PowerWorkflowManager8powerOffEb", "could not dlsym N3PowerWorkflowManager::powerOff");
 
             N3PowerWorkflowManager_powerOff(pwm, false);
-            return nm_action_result_toast("Shutting down...");
+            return nm_action_result_silent(); // a toast could stay on the screen after it turns off
         } else if (!strcmp(arg, "reboot")) {
             //libnickel 4.13.12638 * _ZN22N3PowerWorkflowManager6rebootEv
             void (*N3PowerWorkflowManager_reboot)(N3PowerWorkflowManager*);
             NM_ACT_XSYM(N3PowerWorkflowManager_reboot, "_ZN22N3PowerWorkflowManager6rebootEv", "could not dlsym N3PowerWorkflowManager::reboot");
 
             N3PowerWorkflowManager_reboot(pwm);
-            return nm_action_result_toast("Rebooting...");
+            return nm_action_result_silent();
         } else if (!strcmp(arg, "sleep")) {
             //libnickel 4.13.12638 * _ZN22N3PowerWorkflowManager12requestSleepEv
             void (*N3PowerWorkflowManager_requestSleep)(N3PowerWorkflowManager*);
@@ -876,7 +982,19 @@ NM_ACTION_(cmd_output) {
     char *tmp1 = strtrim(strsep(&cmd, ":")), *tmp2;
     long timeout = strtol(tmp1, &tmp2, 10);
     cmd = strtrim(cmd);
-    NM_CHECK(nullptr, *tmp1 && !*tmp2 && timeout > 0 && timeout < 10000, "invalid timeout '%s'", tmp1);
+
+    // If enabled, the event loop is run while waiting (without handling input),
+    // which allows a longer timeout since it won't trigger nickel's watchdog.
+    // Note that nm_menu_item_do prevents the config from being changed and
+    // other items from running in the meantime.
+    const char *opt = nm_global_config_experimental("cmd_output_responsive");
+    bool responsive = opt && !strcmp(opt, "1");
+    long timeout_max = responsive ? 120000 : 10000;
+    if (!(*tmp1 && !*tmp2 && timeout > 0 && timeout < timeout_max && cmd)) {
+        nm_err_set("invalid timeout '%s' or missing command: timeout must be between 0 and %ld", tmp1, timeout_max);
+        free(tmp);
+        return nullptr;
+    }
 
     // parse the quiet option and update cmd if it's specified
     char *tmp3 = strdup(cmd);
@@ -901,7 +1019,25 @@ NM_ACTION_(cmd_output) {
     free(tmp3);
     free(tmp);
 
-    bool ok = proc.waitForFinished(timeout);
+    bool ok;
+    if (responsive && proc.waitForStarted(1000)) {
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        QObject::connect(&proc, SIGNAL(finished(int,QProcess::ExitStatus)), &loop, SLOT(quit()));
+        timer.start(timeout);
+        if (proc.state() != QProcess::NotRunning)
+            loop.exec(QEventLoop::ExcludeUserInputEvents);
+        ok = proc.state() == QProcess::NotRunning;
+        if (!ok) {
+            proc.kill();
+            proc.waitForFinished(500);
+            NM_ERR_RET(nullptr, "could not run process: timed out");
+        }
+    } else {
+        ok = proc.waitForFinished(timeout);
+    }
     if (!ok) {
         switch (proc.error()) {
         case QProcess::Timedout:
@@ -915,16 +1051,32 @@ NM_ACTION_(cmd_output) {
         }
     }
 
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() != 0)
-        NM_ERR_RET(nullptr, "could not run process: process exited with status %d", proc.exitCode());
+    int limit = 500;
+    if (const char *l = nm_global_config_experimental("cmd_output_limit")) {
+        int n = atoi(l);
+        if (n > 0 && n <= 20000)
+            limit = n;
+    }
 
-    QString out = proc.readAllStandardOutput();
-    if (out.length() > 500)
-        out = out.left(500) + "...";
+    QString out = QString::fromUtf8(proc.readAllStandardOutput());
+
+    if (proc.exitStatus() == QProcess::CrashExit)
+        NM_ERR_RET(nullptr, "could not run process: process crashed");
+
+    if (proc.exitCode() != 0) {
+        out = out.trimmed().right(200); // the error is usually at the end (and nm_err has a limited length)
+        if (quiet || out.isEmpty())
+            NM_ERR_RET(nullptr, "could not run process: process exited with status %d", proc.exitCode());
+        nm_err_set("process exited with status %d:<br>%s", proc.exitCode(), out.toHtmlEscaped().replace("\n", "<br>").toUtf8().constData());
+        return nullptr;
+    }
+
+    if (out.length() > limit)
+        out = out.left(limit) + "...";
 
     return quiet
         ? nm_action_result_silent()
-        : nm_action_result_msg("%s", qPrintable(Qt::convertFromPlainText(out, Qt::WhiteSpacePre)));
+        : nm_action_result_msg("%s", Qt::convertFromPlainText(out, Qt::WhiteSpacePre).toUtf8().constData());
 }
 
 NM_ACTION_(nickel_bluetooth) {
@@ -1090,4 +1242,92 @@ NM_ACTION_(nickel_screenshot) {
             NM_ERR_RET(nullptr, "unknown nickel_screenshot action '%s'", arg);
             break;
     }
+}
+
+// nm_setting_state gets the current value of a boolean nickel_setting.
+static int nm_setting_state(const char *name) {
+    static const struct {
+        const char *name;
+        const char *vtable;
+        const char *getter; // if null, the key is used
+        const char *key;
+    } settings_info[] = {
+        {"invert",              "_ZTV15FeatureSettings", "_ZN15FeatureSettings12invertScreenEv",             nullptr},
+        {"screenshots",         "_ZTV15FeatureSettings", nullptr,                                            "Screenshots"},
+        {"dark_mode",           "_ZTV15ReadingSettings", "_ZN15ReadingSettings11getDarkModeEv",              nullptr},
+        {"invert_page_buttons", "_ZTV15ReadingSettings", "_ZN15ReadingSettings21invertPageTurnButtonsEv",    nullptr},
+        {"swipe_only",          "_ZTV15ReadingSettings", nullptr,                                            "pageTurnGesture"},
+        {"lockscreen",          "_ZTV13PowerSettings",   "_ZN13PowerSettings16getUnlockEnabledEv",           nullptr},
+        {"sleep_cover",         "_ZTV13PowerSettings",   "_ZN13PowerSettings24getSleepAccessoryEnabledEv",   nullptr},
+        {"force_wifi",          "_ZTV11DevSettings",     nullptr,                                            "ForceWifiOn"},
+        {"auto_usb_gadget",     "_ZTV11DevSettings",     nullptr,                                            "AutoUsbGadget"},
+    };
+
+    for (auto const& info : settings_info) {
+        if (strcmp(info.name, name))
+            continue;
+
+        SettingsSymbols syms = prepare_Settings_symbols();
+        Device *dev = get_Device_getCurrentDevice();
+        void *vtable = dlsym(RTLD_DEFAULT, info.vtable);
+        void *base_vtable = dlsym(RTLD_DEFAULT, "_ZTV8Settings");
+        void *getter = info.getter ? dlsym(RTLD_DEFAULT, info.getter) : nullptr;
+        if (!syms.Settings_saveSetting || !dev || !vtable || !base_vtable || (info.getter && !getter))
+            return -1;
+
+        // see nickel_setting for an explanation of the vtable stuff
+        Settings *settings = alloca(128);
+        if (syms.Settings_Settings)
+            syms.Settings_Settings(settings, dev, false);
+        else
+            syms.Settings_SettingsLegacy(settings, dev);
+
+        void **&vptr = *reinterpret_cast<void***>(settings);
+        if (reinterpret_cast<uintptr_t>(vptr) != reinterpret_cast<uintptr_t>(base_vtable)+8)
+            return -1; // unexpected layout, so it isn't safe to do anything else
+        vptr = reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(vtable)+8);
+
+        int state;
+        if (getter)
+            state = reinterpret_cast<bool(*)(Settings*)>(getter)(settings);
+        else if (!strcmp(name, "swipe_only"))
+            state = syms.Settings_getSetting(settings, QString::fromLatin1(info.key), QVariant(0)).toInt() == 2;
+        else
+            state = syms.Settings_getSetting(settings, QString::fromLatin1(info.key), QVariant(false)).toBool();
+
+        syms.Settings_SettingsD(settings);
+        return state;
+    }
+    return -1;
+}
+
+int nm_action_state(nm_action_fn_t act, const char *arg) {
+    int state = -1;
+    if (act == NM_ACTION(nickel_setting)) {
+        char *tmp = strdupa(arg);
+        char *arg1 = strtrim(strsep(&tmp, ":"));
+        char *arg2 = strtrim(tmp);
+        if (arg2 && !strcmp(arg1, "toggle"))
+            state = nm_setting_state(arg2);
+        else if (arg2 && !strcmp(arg2, "toggle"))
+            state = nm_setting_state(arg1);
+    } else if (act == NM_ACTION(nickel_wifi) && !strcmp(arg, "toggle")) {
+        WirelessWorkflowManager *(*sharedInstance)();
+        bool (*isAirplaneMode)(WirelessWorkflowManager*);
+        NM_ACT_SYM(sharedInstance, "_ZN23WirelessWorkflowManager14sharedInstanceEv");
+        NM_ACT_SYM(isAirplaneMode, "_ZN23WirelessWorkflowManager14isAirplaneModeEv");
+        WirelessWorkflowManager *wfm = sharedInstance && isAirplaneMode ? sharedInstance() : nullptr;
+        if (wfm)
+            state = !isAirplaneMode(wfm);
+    } else if (act == NM_ACTION(nickel_bluetooth) && !strcmp(arg, "toggle")) {
+        BluetoothManager *(*sharedInstance)();
+        uint (*up)(BluetoothManager*);
+        NM_ACT_SYM(sharedInstance, "_ZN16BluetoothManager14sharedInstanceEv");
+        NM_ACT_SYM(up, "_ZNK16BluetoothManager2upEv");
+        BluetoothManager *btm = sharedInstance && up ? sharedInstance() : nullptr;
+        if (btm)
+            state = !!up(btm);
+    }
+    nm_err_set(NULL);
+    return state;
 }

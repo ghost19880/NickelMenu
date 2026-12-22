@@ -17,5 +17,10 @@ compile_commands.json
 /src/kfmon.o
 /src/util.o
 /src/action_cc.o
+/src/argtransform.o
 /src/nickelmenu.o
 test.syms
+/test/unit/config_test
+/test/unit/argtransform_test
+/test/unit/util.o
+/test/unit/tmp/

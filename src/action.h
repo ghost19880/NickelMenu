@@ -57,6 +57,11 @@ void nm_action_result_free(nm_action_result_t *res);
     X(skip)               \
     X(uninstall)
 
+// nm_action_state gets whether the thing toggled by an action is currently
+// enabled (0 or 1). If the action isn't a toggle, or the state couldn't be
+// determined, -1 is returned. It does not set nm_err.
+int nm_action_state(nm_action_fn_t act, const char *arg);
+
 #define X(name) NM_ACTION_(name);
 NM_ACTIONS
 #undef X

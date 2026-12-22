@@ -31,6 +31,7 @@ typedef struct {
     char *desc; // only used for making the errors more meaningful (it is the title)
     char *arg;
     nm_menu_location_t loc;
+    int parent; // see nm_menu_item_t
     nm_generator_fn_t generate; // should be as quick as possible with a short timeout, as it will block startup
     struct timespec time;
 } nm_generator_t;

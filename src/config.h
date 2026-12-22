@@ -37,8 +37,10 @@ int nm_config_files_update(nm_config_file_t **files);
 // nm_config_files_free frees the list of configuration files.
 void nm_config_files_free(nm_config_file_t *files);
 
-// nm_config_parse parses the configuration files. If there are syntax errors,
-// file access errors, or invalid action names for menu_item, then NULL is
+// nm_config_parse parses the configuration files. Invalid lines (and the entire
+// menu item, if it is part of one) are skipped, and a menu item which shows the
+// errors is added to the beginning of the main menu. If there is another kind
+// of error (e.g. a file can't be read, or there are too many items), NULL is
 // returned and nm_err is set. On success, the config is returned.
 nm_config_t *nm_config_parse(nm_config_file_t *files);
 
@@ -80,6 +82,17 @@ nm_menu_item_t **nm_global_config_items(size_t *n_out);
 // nm_global_config_update is called). If it doesn't exist, NULL will be
 // returned.
 const char *nm_global_config_experimental(const char *key);
+
+// nm_global_config_revision gets the current revision without updating it.
+int nm_global_config_revision();
+
+// nm_global_config_lock prevents nm_global_config_update from doing anything
+// while it is locked, so the current items remain valid. It is not recursive.
+void nm_global_config_lock(bool lock);
+
+// nm_global_config_main_needed returns false if the main menu is empty, but
+// there are items in another menu.
+bool nm_global_config_main_needed();
 
 #ifdef __cplusplus
 }

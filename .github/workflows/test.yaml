@@ -22,3 +22,16 @@ jobs:
       run: cd test/syms && go build -o ../../test.syms .
     - name: Run
       run: cd src && ../test.syms
+
+  unit:
+    name: NickelMenu / Unit
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        submodules: true
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qtbase5-dev
+    - name: Run
+      run: make -C test/unit test SANITIZE=-fsanitize=address,undefined

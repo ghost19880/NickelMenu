@@ -53,49 +53,52 @@ nm_config_file_t *nm_config_files() {
     int n = scandir(NM_CONFIG_DIR, &nl, nm_config_files_filter, alphasort);
     NM_CHECK(NULL, n != -1, "could not scan config dir: %m");
 
+    nm_err_set(NULL);
     for (int i = 0; i < n; i++) {
-        struct dirent *de = nl[i];
-
         char *fn;
-        if (asprintf(&fn, "%s/%s", NM_CONFIG_DIR, de->d_name) == -1)
-            fn = NULL;
+        if (asprintf(&fn, "%s/%s", NM_CONFIG_DIR, nl[i]->d_name) == -1) {
+            NM_ERR_SET("could not build full path for config file");
+            break;
+        }
 
         struct stat statbuf;
-        if (!fn || stat(fn, &statbuf)) {
-            while (cfs) {
-                nm_config_file_t *tmp = cfs->next;
-                free(cfs);
-                cfs = tmp;
-            }
-            if (!fn)
-                NM_ERR_RET(NULL, "could not build full path for config file");
+        if (stat(fn, &statbuf)) {
+            NM_ERR_SET("could not stat %s: %m", fn);
             free(fn);
-            NM_ERR_RET(NULL, "could not stat %s/%s", NM_CONFIG_DIR, de->d_name);
+            break;
         }
 
         // skip it if it isn't a file
-        if (de->d_type != DT_REG && !S_ISREG(statbuf.st_mode)) {
+        if (!S_ISREG(statbuf.st_mode)) {
             NM_LOG("config: skipping %s because not a regular file", fn);
             free(fn);
             continue;
         }
 
-        if (cfc) {
-            cfc->next = calloc(1, sizeof(nm_config_file_t));
-            cfc = cfc->next;
-        } else {
-            cfs = calloc(1, sizeof(nm_config_file_t));
-            cfc = cfs;
+        nm_config_file_t *cf = calloc(1, sizeof(nm_config_file_t));
+        if (!cf) {
+            NM_ERR_SET("could not allocate memory for config file");
+            free(fn);
+            break;
         }
+        cf->path = fn;
+        cf->mtime = statbuf.st_mtim;
 
-        cfc->path = fn;
-        cfc->mtime = statbuf.st_mtim;
-
-        free(de);
+        if (cfc)
+            cfc->next = cf;
+        else
+            cfs = cf;
+        cfc = cf;
     }
 
+    for (int i = 0; i < n; i++)
+        free(nl[i]);
     free(nl);
-    nm_err_set(NULL);
+
+    if (nm_err_peek()) {
+        nm_config_files_free(cfs);
+        return NULL;
+    }
     return cfs;
 }
 
@@ -137,6 +140,7 @@ int nm_config_files_update(nm_config_file_t **files) {
 void nm_config_files_free(nm_config_file_t *files) {
     while (files) {
         nm_config_file_t *tmp = files->next;
+        free(files->path);
         free(files);
         files = tmp;
     }
@@ -180,6 +184,14 @@ typedef struct nm_config_parse__state_t {
     nm_generator_t *cfg_gn_c; // generator (current)
 
     nm_config_experimental_t *cfg_ex_c; // experimental (current)
+
+    int                sub_n;   // number of submenus (i.e. the last id used)
+    int                sub_c;   // submenu (current), or 0
+    nm_menu_location_t sub_loc; // submenu location (current)
+
+    bool  skip_chain; // whether to ignore chains since the item they belong to was invalid
+    char *errs;       // errors for skipped lines, or NULL
+    int   errs_n;     // number of errors
 } nm_config_parse__state_t;
 
 typedef enum nm_config_parse__append__ret_t {
@@ -192,6 +204,10 @@ static nm_config_parse__append__ret_t nm_config_parse__append_item(nm_config_par
 static nm_config_parse__append__ret_t nm_config_parse__append_action(nm_config_parse__state_t *restrict state, nm_menu_action_t *const restrict act); // note: next pointer will be ignored (add another one by calling this again)
 static nm_config_parse__append__ret_t nm_config_parse__append_generator(nm_config_parse__state_t *restrict state, nm_generator_t *const restrict gn);
 static nm_config_parse__append__ret_t nm_config_parse__append_experimental(nm_config_parse__state_t *restrict state, nm_config_experimental_t *const restrict ex);
+
+// nm_config_parse__invalid records an error for an invalid line, removes the
+// current item if the line was part of it, and ignores the rest of the chain.
+static void nm_config_parse__invalid(nm_config_parse__state_t *restrict state, bool chain, const char *path, int line_n, const char *err);
 
 static const char* nm_config_parse__strerror(nm_config_parse__append__ret_t ret) {
     switch (ret) {
@@ -218,6 +234,31 @@ static bool nm_config_parse__line_item(const char *type, char **line, nm_menu_it
 static bool nm_config_parse__line_chain(const char *type, char **line, nm_menu_action_t *act_out);
 static bool nm_config_parse__line_generator(const char *type, char **line, nm_generator_t *gn_out);
 static bool nm_config_parse__line_experimental(const char *type, char **line, nm_config_experimental_t *ex_out);
+static bool nm_config_parse__line_separator(const char *type, char **line, nm_menu_item_t *it_out);
+static bool nm_config_parse__line_submenu(const char *type, char **line, nm_menu_item_t *it_out);
+
+// nm_config_hidden checks if any config file contains a hide line for path.
+static bool nm_config_hidden(nm_config_file_t *files, const char *path) {
+    const char *bn = strrchr(path, '/');
+    bn = bn ? bn + 1 : path;
+
+    bool    hidden = false;
+    char   *line   = NULL;
+    size_t  bufsz  = 0;
+    for (nm_config_file_t *cf = files; cf && !hidden; cf = cf->next) {
+        FILE *f = fopen(cf->path, "r");
+        if (!f)
+            continue; // the error will be handled when it is parsed
+        while (!hidden && getline(&line, &bufsz, f) != -1) {
+            char *cur = strtrim(line);
+            char *typ = strtrim(strsep(&cur, ":"));
+            hidden = !strcmp(typ, "hide") && cur && !strcmp(strtrim(cur), bn);
+        }
+        fclose(f);
+    }
+    free(line);
+    return hidden;
+}
 
 nm_config_t *nm_config_parse(nm_config_file_t *files) {
     const char *err = NULL;
@@ -241,12 +282,34 @@ nm_config_t *nm_config_parse(nm_config_file_t *files) {
         if (cfgfile)                    \
             fclose(cfgfile);            \
         free(line);                     \
-        nm_config_free(state.cfg_c);    \
+        free(state.errs);               \
+        nm_config_free(state.cfg_s);    \
         return NULL;                    \
     } while (0)
 
+    // skip the current line (use this for errors caused by the config itself)
+    #define INVALID(chain, msg) {                                            \
+        nm_config_parse__invalid(&state, chain, cf->path, line_n, msg);      \
+        continue;                                                            \
+    }
+
+    // append something, returning on allocation errors, and skipping the line
+    // on other ones
+    #define APPEND(chain, call)                                              \
+        if ((ret = (call)) == NM_CONFIG_PARSE__APPEND__RET_ALLOC_ERROR)      \
+            RETERR("file %s: line %d: error appending to config: %s",        \
+                cf->path, line_n, nm_config_parse__strerror(ret));           \
+        else if (ret)                                                        \
+            INVALID(chain, nm_config_parse__strerror(ret))
+
+    #define PARENT(loc_) ((state.sub_c && state.sub_loc == (loc_)) ? state.sub_c : 0)
+
     for (nm_config_file_t *cf = files; cf; cf = cf->next) {
         NM_LOG("config: reading config file %s", cf->path);
+
+        bool hidden = nm_config_hidden(files, cf->path);
+        if (hidden)
+            NM_LOG("config: ... file is hidden, only using experimental options");
 
         line_n  = 0;
         cfgfile = fopen(cf->path, "r");
@@ -263,68 +326,87 @@ nm_config_t *nm_config_parse(nm_config_file_t *files) {
 
             char *s_typ = strtrim(strsep(&cur, ":"));
 
+            if (!strcmp(s_typ, "hide")) {
+                if (!cur || !*strtrim(cur))
+                    INVALID(false, "parse hide: field 2: expected config file name");
+                continue; // see nm_config_hidden
+            }
+
+            if (hidden && strcmp(s_typ, "experimental"))
+                continue;
+
             if (nm_config_parse__line_item(s_typ, &cur, &tmp_it, &tmp_act)) {
                 if ((err = nm_err()))
-                    RETERR("file %s: line %d: parse menu_item: %s",
-                        cf->path,
-                        line_n,
-                        err);
-                if ((ret = nm_config_parse__append_item(&state, &tmp_it)))
-                    RETERR("file %s: line %d: error appending item to config: %s",
-                        cf->path,
-                        line_n,
-                        nm_config_parse__strerror(ret));
-                if ((ret = nm_config_parse__append_action(&state, &tmp_act)))
-                    RETERR("file %s: line %d: error appending action to config: %s",
-                        cf->path,
-                        line_n,
-                        nm_config_parse__strerror(ret));
+                    INVALID(false, err);
+                tmp_it.parent = PARENT(tmp_it.loc);
+                APPEND(false, nm_config_parse__append_item(&state, &tmp_it));
+                APPEND(true, nm_config_parse__append_action(&state, &tmp_act));
+                state.skip_chain = false;
                 continue;
             }
 
+            if (!strncmp(s_typ, "chain_", 6) && state.skip_chain)
+                continue;
+
             if (nm_config_parse__line_chain(s_typ, &cur, &tmp_act)) {
                 if ((err = nm_err()))
-                    RETERR("file %s: line %d: parse chain: %s",
-                        cf->path,
-                        line_n,
-                        err);
-                if ((ret = nm_config_parse__append_action(&state, &tmp_act)))
-                    RETERR("file %s: line %d: error appending action to config: %s",
-                        cf->path,
-                        line_n,
-                        nm_config_parse__strerror(ret));
+                    INVALID(true, err);
+                APPEND(true, nm_config_parse__append_action(&state, &tmp_act));
                 continue;
             }
 
             if (nm_config_parse__line_generator(s_typ, &cur, &tmp_gn)) {
                 if ((err = nm_err()))
-                    RETERR("file %s: line %d: parse generator: %s",
-                        cf->path,
-                        line_n,
-                        err);
-                if ((ret = nm_config_parse__append_generator(&state, &tmp_gn)))
-                    RETERR("file %s: line %d: error appending generator to config: %s",
-                        cf->path,
-                        line_n,
-                        nm_config_parse__strerror(ret));
+                    INVALID(false, err);
+                tmp_gn.parent = PARENT(tmp_gn.loc);
+                APPEND(false, nm_config_parse__append_generator(&state, &tmp_gn));
+                state.skip_chain = false;
                 continue;
             }
 
             if (nm_config_parse__line_experimental(s_typ, &cur, &tmp_ex)) {
                 if ((err = nm_err()))
-                    RETERR("file %s: line %d: parse experimental option: %s",
-                        cf->path,
-                        line_n,
-                        err);
-                if ((ret = nm_config_parse__append_experimental(&state, &tmp_ex)))
-                    RETERR("file %s: line %d: error appending experimental option to config: %s",
-                        cf->path,
-                        line_n,
-                        nm_config_parse__strerror(ret));
+                    INVALID(false, err);
+                APPEND(false, nm_config_parse__append_experimental(&state, &tmp_ex));
+                state.skip_chain = false;
                 continue;
             }
 
-            RETERR("file %s: line %d: field 1: unknown type '%s'", cf->path, line_n, s_typ);
+            if (nm_config_parse__line_separator(s_typ, &cur, &tmp_it)) {
+                if ((err = nm_err()))
+                    INVALID(false, err);
+                tmp_it.parent = PARENT(tmp_it.loc);
+                APPEND(false, nm_config_parse__append_item(&state, &tmp_it));
+                state.cfg_it_c = NULL; // it can't have actions
+                state.skip_chain = false;
+                continue;
+            }
+
+            if (nm_config_parse__line_submenu(s_typ, &cur, &tmp_it)) {
+                state.sub_c = 0;
+                if ((err = nm_err()))
+                    INVALID(false, err);
+                tmp_it.submenu = state.sub_n + 1;
+                APPEND(false, nm_config_parse__append_item(&state, &tmp_it));
+                state.cfg_it_c = NULL; // it can't have actions
+                state.skip_chain = false;
+                state.sub_c = ++state.sub_n;
+                state.sub_loc = tmp_it.loc;
+                continue;
+            }
+
+            if (!strcmp(s_typ, "menu_submenu_end")) {
+                if (!state.sub_c)
+                    INVALID(false, "parse menu_submenu_end: not in a submenu");
+                state.cfg_it_c = NULL;
+                state.skip_chain = false;
+                state.sub_c = 0;
+                continue;
+            }
+
+            char msg[256];
+            snprintf(msg, sizeof(msg), "field 1: unknown type '%s'", s_typ);
+            INVALID(false, msg);
         }
 
         // reset the current per-file state
@@ -333,9 +415,36 @@ nm_config_t *nm_config_parse(nm_config_file_t *files) {
         state.cfg_it_act_c = NULL;
         state.cfg_gn_c     = NULL;
         state.cfg_ex_c     = NULL;
+        state.sub_c        = 0;
+        state.skip_chain   = false;
 
         fclose(cfgfile);
         cfgfile = NULL;
+    }
+
+    #undef INVALID
+    #undef APPEND
+    #undef PARENT
+
+    if (state.errs) {
+        // append the error item to a new list, then put it before the others
+        nm_config_parse__state_t estate = {0};
+        if ((ret = nm_config_parse__append_item(&estate, &(nm_menu_item_t){
+            .loc = NM_MENU_LOCATION(main),
+            .lbl = "Config Error",
+        })) || (ret = nm_config_parse__append_action(&estate, &(nm_menu_action_t){
+            .act        = NM_ACTION(dbg_msg),
+            .on_failure = true,
+            .on_success = true,
+            .arg        = state.errs,
+        }))) {
+            nm_config_free(estate.cfg_s);
+            RETERR("error appending error item to config: %s", nm_config_parse__strerror(ret));
+        }
+        estate.cfg_s->next = state.cfg_s;
+        state.cfg_s = estate.cfg_s;
+        if (!state.cfg_c)
+            state.cfg_c = estate.cfg_c;
     }
 
     if (!state.cfg_c) {
@@ -407,7 +516,47 @@ nm_config_t *nm_config_parse(nm_config_file_t *files) {
     NM_MENU_LOCATIONS
     #undef X
 
+    free(line);
+    free(state.errs);
+    nm_err_set(NULL);
     return state.cfg_s;
+}
+
+static void nm_config_parse__invalid(nm_config_parse__state_t *restrict state, bool chain, const char *path, int line_n, const char *err) {
+    NM_LOG("config: skipping invalid line: file %s: line %d: %s", path, line_n, err);
+
+    if (chain && state->cfg_it_c) {
+        // running only part of a chain could be dangerous, so remove the item
+        nm_config_t *prev = NULL, *cur = state->cfg_s;
+        while (cur && cur != state->cfg_c) {
+            prev = cur;
+            cur = cur->next;
+        }
+        if (prev)
+            prev->next = NULL;
+        else
+            state->cfg_s = NULL;
+        state->cfg_c = prev;
+        nm_config_free(cur);
+    }
+
+    state->cfg_it_c     = NULL;
+    state->cfg_it_act_s = NULL;
+    state->cfg_it_act_c = NULL;
+    state->cfg_gn_c     = NULL;
+    state->cfg_ex_c     = NULL;
+    state->skip_chain   = true;
+
+    // it needs to fit on the screen
+    if (++state->errs_n > 5)
+        return;
+
+    const char *bn = strrchr(path, '/');
+    char *tmp;
+    if (asprintf(&tmp, "%s%sfile %s: line %d: %s", state->errs ?: "", state->errs ? "<br><br>" : "", bn ? bn + 1 : path, line_n, err) == -1)
+        return;
+    free(state->errs);
+    state->errs = tmp;
 }
 
 static bool nm_config_parse__line_item(const char *type, char **line, nm_menu_item_t *it_out, nm_menu_action_t *action_out) {
@@ -430,7 +579,69 @@ static bool nm_config_parse__line_item(const char *type, char **line, nm_menu_it
     if (!p_lbl) NM_ERR_RET(true, "field 3: expected label, got end of line");
     it_out->lbl = p_lbl;
 
+    if (it_out->loc == NM_MENU_LOCATION(key)) {
+        char *end;
+        long key = strtol(p_lbl, &end, 0);
+        if (!*p_lbl || *end || key <= 0)
+            NM_ERR_RET(true, "field 3: expected a key code, got '%s'", p_lbl);
+        // Escape is the power button, so overriding it would make it impossible to turn it off normally
+        if (key == 0x01000000 || key == 0x010000b7 || key == 0x01000093)
+            NM_ERR_RET(true, "field 3: key code '%s' is used for the power button, so it cannot be overridden", p_lbl);
+    }
+
     return nm_config_parse__lineend_action(4, line, true, true, action_out);
+}
+
+static bool nm_config_parse__line_separator(const char *type, char **line, nm_menu_item_t *it_out) {
+    if (strcmp(type, "menu_separator")) {
+        nm_err_set(NULL);
+        return false;
+    }
+
+    *it_out = (nm_menu_item_t){ .kind = NM_MENU_ITEM_KIND_SEPARATOR };
+
+    char *s_loc = strtrim(strsep(line, ":"));
+    if (!s_loc) NM_ERR_RET(true, "field 2: expected location, got end of line");
+    #define X(name) \
+    else if (!strcmp(s_loc, #name)) it_out->loc = NM_MENU_LOCATION(name);
+    NM_MENU_LOCATIONS
+    #undef X
+    else NM_ERR_RET(true, "field 2: unknown location '%s'", s_loc);
+
+    if (!NM_MENU_LOCATION_IS_MENU(it_out->loc))
+        NM_ERR_RET(true, "field 2: separators are not supported in '%s'", s_loc);
+
+    it_out->lbl = strtrim(*line); // note: optional
+
+    nm_err_set(NULL);
+    return true;
+}
+
+static bool nm_config_parse__line_submenu(const char *type, char **line, nm_menu_item_t *it_out) {
+    if (strcmp(type, "menu_submenu")) {
+        nm_err_set(NULL);
+        return false;
+    }
+
+    *it_out = (nm_menu_item_t){ .kind = NM_MENU_ITEM_KIND_SUBMENU };
+
+    char *s_loc = strtrim(strsep(line, ":"));
+    if (!s_loc) NM_ERR_RET(true, "field 2: expected location, got end of line");
+    #define X(name) \
+    else if (!strcmp(s_loc, #name)) it_out->loc = NM_MENU_LOCATION(name);
+    NM_MENU_LOCATIONS
+    #undef X
+    else NM_ERR_RET(true, "field 2: unknown location '%s'", s_loc);
+
+    if (!NM_MENU_LOCATION_IS_MENU(it_out->loc))
+        NM_ERR_RET(true, "field 2: submenus are not supported in '%s'", s_loc);
+
+    it_out->lbl = strtrim(*line);
+    if (!it_out->lbl || !*it_out->lbl)
+        NM_ERR_RET(true, "field 3: expected label, got end of line");
+
+    nm_err_set(NULL);
+    return true;
 }
 
 static bool nm_config_parse__line_chain(const char *type, char **line, nm_menu_action_t *act_out) {
@@ -554,6 +765,9 @@ static nm_config_parse__append__ret_t nm_config_parse__append_item(nm_config_par
         .loc    = it->loc,
         .lbl    = strdup(it->lbl ? it->lbl : ""),
         .action = NULL,
+        .kind    = it->kind,
+        .submenu = it->submenu,
+        .parent  = it->parent,
     };
 
     if (!cfg_it_n->lbl) {
@@ -633,6 +847,7 @@ static nm_config_parse__append__ret_t nm_config_parse__append_generator(nm_confi
     *cfg_gn_n = (nm_generator_t){
         .desc     = strdup(gn->desc ? gn->desc : ""),
         .loc      = gn->loc,
+        .parent   = gn->parent,
         .arg      = strdup(gn->arg ? gn->arg : ""),
         .generate = gn->generate,
     };
@@ -856,6 +1071,35 @@ static      nm_config_t  *nm_global_menu_config       = NULL; // updated by nm_g
 static   nm_menu_item_t **nm_global_menu_config_items = NULL; // updated by nm_global_config_replace to an error message or the items from nm_global_menu_config
 static           size_t   nm_global_menu_config_n     = 0;    // ^
 static              int   nm_global_menu_config_rev   = -1;   // incremented by nm_global_config_update whenever the config items change for any reason
+static             bool   nm_global_menu_config_lock  = false; // set by nm_global_config_lock
+
+int nm_global_config_revision() {
+    return nm_global_menu_config_rev;
+}
+
+void nm_global_config_lock(bool lock) {
+    nm_global_menu_config_lock = lock;
+}
+
+bool nm_global_config_main_needed() {
+    bool other = false;
+    for (size_t i = 0; i < nm_global_menu_config_n; i++) {
+        switch (nm_global_menu_config_items[i]->loc) {
+        case NM_MENU_LOCATION(main):
+            return true;
+        case NM_MENU_LOCATION(reader):
+        case NM_MENU_LOCATION(browser):
+        case NM_MENU_LOCATION(library):
+        case NM_MENU_LOCATION(selection):
+        case NM_MENU_LOCATION(selection_search):
+            other = true;
+            break;
+        default:
+            break;
+        }
+    }
+    return !other;
+}
 
 nm_menu_item_t **nm_global_config_items(size_t *n_out) {
     if (n_out)
@@ -868,6 +1112,18 @@ const char *nm_global_config_experimental(const char *key) {
 }
 
 static void nm_global_config_replace(nm_config_t *cfg, const char *err) {
+    // if there isn't a config, the items are from the last error, so they aren't
+    // freed with it
+    if (!nm_global_menu_config && nm_global_menu_config_items) {
+        for (size_t i = 0; i < nm_global_menu_config_n; i++) {
+            nm_menu_item_t *it = nm_global_menu_config_items[i];
+            free(it->action->arg);
+            free(it->action);
+            free(it->lbl);
+            free(it);
+        }
+    }
+
     if (nm_global_menu_config_n)
         nm_global_menu_config_n = 0;
 
@@ -920,6 +1176,12 @@ static void nm_global_config_replace(nm_config_t *cfg, const char *err) {
 }
 
 int nm_global_config_update() {
+    if (nm_global_menu_config_lock) {
+        NM_LOG("global: config is in use, not updating");
+        nm_err_set(NULL);
+        return nm_global_menu_config_rev;
+    }
+
     NM_LOG("global: scanning for config files");
     int state = nm_config_files_update(&nm_global_menu_config_files);
     if (state == -1) {

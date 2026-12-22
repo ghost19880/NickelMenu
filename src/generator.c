@@ -55,6 +55,7 @@ nm_menu_item_t **nm_generator_do(nm_generator_t *gen, size_t *sz_out) {
                 NM_LOG("generator: bug: generator should not set the menu item location, as it will be overridden");
 
             items[i]->loc = gen->loc;
+            items[i]->parent = gen->parent;
         }
     }
 

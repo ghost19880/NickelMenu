@@ -25,6 +25,10 @@
 #                                      all arguments will support substitutions in the form {A|B|C} as follows (see the end of this file for examples):
 #                                          A is the string to substitute
 #                                              1 - current selection
+#                                              2 - chapter title
+#                                              3 - book title (4.25.15875+)
+#                                              4 - book author (4.25.15875+)
+#                                              5 - book id (4.25.15875+) (for sideloaded books, this is the path, starting with file://)
 #                                          B is zero or more transformations applied from left to right:
 #                                              a - all to lowercase
 #                                              A - all to uppercase
@@ -49,6 +53,14 @@
 #                                              % - url encode all non-alphanumeric chars
 #                   selection_search - the search sub-menu of the selection menu (4.20.14622+)
 #                                      see above
+#                 or one of the following, which are not menus (4.23.15505+, changes require a reboot):
+#                   on_boot          - runs the item about 30 seconds after Nickel starts
+#                                      (if the device is turned off or crashes less than a minute after this, on_boot items will be skipped the next time)
+#                   on_wake          - runs the item after waking from sleep
+#                   on_sleep         - runs the item before going to sleep (messages and errors will not be shown)
+#                   key              - runs the item when a key is pressed (for page turn buttons or bluetooth controllers)
+#                                      the label must be the Qt key code as a number (e.g. 0x01000016) (use the key_show experimental option to find it)
+#                                      the key will not do anything else, and the power button cannot be used
 #     <label>     the label to show on the menu item (must not contain :)
 #     <action>    the type of action to run, one of:
 #                   cmd_spawn          - starts a command in the background
@@ -97,6 +109,11 @@
 #                                          screenshots     - FeatureSettings.Screenshots
 #                                          force_wifi      - DeveloperSettings.ForceWifiOn (note: the setting doesn't apply until you toggle WiFi)
 #                                          auto_usb_gadget - Automatically enable USB mass storage on connection
+#                                          sleep_cover     - PowerOptions.SleepAccessoryEnabled (4.23.15505+)
+#                                          swipe_only      - ReadingSettings.pageTurnGesture (enabled: only swiping turns pages, disabled: tapping and swiping)
+#                                          invert_page_buttons - swaps the page turn buttons (4.23.15505+)
+#                                          (you may need to reopen the book for the last two to take effect)
+#                                        to set the number of pages between full refreshes, use <number>:refresh_pages (4.23.15505+)
 #                   nickel_extras      - the mimetype of the plugin, or one of:
 #                                          unblock_it
 #                                          sketch_pad
@@ -115,6 +132,8 @@
 #                                          force_usb_connection - forces a usb connection dialog to be shown
 #                                          rescan_books         - forces nickel to rescan books (4.13.12638+)
 #                                          rescan_books_full    - forces a full usb connect/disconnect cycle (4.13.12638+)
+#                                          sync                 - starts syncing
+#                                          version              - shows the NickelMenu version
 #                   nickel_open        - one of:
 #                                          discover:storefront       - Kobo Store
 #                                          discover:wishlist         - Wishlist
@@ -133,6 +152,10 @@
 #                                          reading_life:words        - My Words
 #                                          store:overdrive           - OverDrive (4.10.11655+) (note: if you don't have an active OverDrive account, it will give you a "Network Error")
 #                                          store:search              - Search
+#                                          more:settings             - Settings (4.23.15505+)
+#                                          more:activity             - Activity (4.23.15505+)
+#                                          more:beta                 - Beta Features (4.23.15505+)
+#                                          more:help                 - Help (4.23.15505+)
 #                   nickel_wifi        - one of:
 #                                          autoconnect        - attempts to enable and connect to wifi (similar to what happens when you open a link)
 #                                          autoconnect_silent - attempts to connect to wifi in the background (does nothing if wifi is disabled, the battery is low, is already connected, or there aren't any known networks in range) (no errors are shown) (similar to what happens when you turn on the Kobo)
@@ -174,6 +197,22 @@
 #     was executed in the chain (not necessarily the last one in the config
 #     file).
 #
+#   menu_separator:<location>
+#   menu_separator:<location>:<title>
+#     Adds a thicker separator or a section title. This is supported in the main,
+#     reader, browser, and library menus.
+#
+#   menu_submenu:<location>:<label>
+#   menu_submenu_end
+#     Adds a submenu (4.23.15505+). All menu_item, menu_separator, and generator
+#     lines for the same location are added to it until menu_submenu_end, another
+#     menu_submenu, or the end of the file. This is supported in the main, reader,
+#     browser, and library menus.
+#
+#   hide:<file>
+#     Hides everything from another config file in this folder, except for the
+#     experimental options. This is useful for hiding items added by other mods.
+#
 #   generator:<location>:<generator>
 #   generator:<location>:<generator>:<arg>
 #     Generates menu items dynamically during startup.
@@ -207,11 +246,23 @@
 #                                                            4 - Discover
 #                                                            5 - More
 #
+#              cmd_output_limit      - the number of characters shown by cmd_output (default 500, max 20000)
+#              cmd_output_responsive - set to 1 to let Nickel keep running while waiting for cmd_output, which increases the maximum timeout to 120000
+#                                      (it still won't respond to input until the command finishes)
+#              menu_show_state       - set to 1 to show whether toggles for nickel_setting, nickel_wifi, and nickel_bluetooth are enabled
+#                                      (only the first action of an item is checked)
+#              key_show              - set to 1 to show the key code when a key is pressed (for menu_item:key)
+#
 #              <main menu option>    one of:
+#                  style            - set to native to change the defaults of the options below to match the stock popovers
+#                                     (caret=1, flush_separators=1, italic=0, and an offset_x of 2% of the screen width)
+#                                     (menu-level)
+#                  direct           - set to 1 to directly run the item when there is only one in the main menu (menu-level)
 #                  enabled          - controls enablement of the NickelMenu button on 4.23.15505+
+#                                     (by default, it is hidden if there are only items in other menus)
 #                  label            - sets the label used for the NickelMenu button on 4.23.15505+
 #                  icon             - sets the icon used for the NickelMenu button on 4.23.15505+
-#                  icon_active      - sets the active icon used for the NickelMenu button on 4.23.15505+
+#                  icon_active      - sets the active icon used for the NickelMenu button on 4.23.15505+ (while the menu is open)
 #                  caret            - set to 1 to draw the native popover caret/pointer on the from-scratch
 #                                     main menu popover on 4.23.15505+ (menu-level, NOT per-button or indexed;
 #                                     default off). The caret is aimed at the NickelMenu tab button.
@@ -283,15 +334,31 @@
 #   menu_item :browser :Invert Screen      :nickel_setting     :toggle :invert
 #   menu_item :browser :Open Pop-Up        :nickel_browser     :modal
 #
+#   menu_submenu   :main    :Tools
+#   menu_item      :main    :Sync               :nickel_misc        :sync
+#   menu_item      :main    :Settings           :nickel_open        :more:settings
+#   menu_submenu_end
+#   menu_separator :main    :Power
+#   menu_item      :main    :Sleep              :power              :sleep
+#
+# Dark mode from 20:00 to 07:00, but not for the cover shown while sleeping:
+#
+#   menu_item :on_sleep :Dark mode off     :nickel_setting     :disable :dark_mode
+#   menu_item :on_wake  :Dark mode         :cmd_output         :500:quiet:h=$(date +%H); [ $h -ge 20 ] || [ $h -lt 7 ]
+#     chain_failure                        :skip               :-1
+#     chain_success                        :nickel_setting     :enable :dark_mode
+#
 # And here are some examples of selection menu substitutions:
 #
 #   menu_item :selection        :Run command       :cmd_output     :500:echo '{1||$}'
 #   menu_item :selection        :Complex example   :cmd_output     :500:echo '{1|aS|"$}'
+#   menu_item :selection        :Word and book     :dbg_msg        :{1|S|} ({3||}, {4||})
+#   menu_item :selection_search :Search in context :nickel_browser :modal:https://duckduckgo.com/?q={1|S|%}%20{3|S|%}
 #   menu_item :selection_search :Search DuckDuckGo :nickel_browser :modal:https://duckduckgo.com/?q={1|S|%}
 #   menu_item :selection_search :Search TLFi       :nickel_browser :modal:https://www.cnrtl.fr/definition/{1|S|%} #menubox,#header,#nav,#footer,td>.box.bottombox{display:none} #wrap{max-width:100%;width:auto;border-width:0} .tab_box a{padding:8px 6px !important;margin-right:0 !important;border:none !important;background:0 0 !important} .tab_box{padding-bottom:8px} a[href*="/proxemie/"],a[href*="/aide/"]{display:none}
 #
-# If there is an error in the configuration, an item which displays it will be
-# added to the main menu. If an internal error occurs, it is written to syslog,
+# If there is an error in the configuration, the invalid items will be skipped,
+# and an item which displays the error will be added to the main menu. If an internal error occurs, it is written to syslog,
 # which can be viewed over telnet or SSH (the username is root) with the command
 # logread.
 #
@@ -311,6 +378,15 @@
 # - KOReader: https://github.com/koreader/koreader/wiki/Installation-on-Kobo-devices
 # - Plato: https://github.com/baskerville/plato/blob/master/doc/GUIDE.md
 # - Vlasovsoft: https://wiki.vlasovsoft.net/doku.php?id=en:installation
+#
+# If cmd_spawn and cmd_output fail with "could not start process" or "missing
+# program or wrong permissions" even though the command works over telnet or SSH,
+# Nickel may be using too much memory for the kernel to let it start another
+# process. To check, run "echo 1 > /proc/sys/vm/overcommit_memory" over telnet or
+# SSH, then try it again. This only lasts until the next reboot. If it helps, you
+# can also try setting it after each startup, before Nickel uses more memory:
+#
+#   menu_item :on_boot :Memory fix :cmd_spawn :quiet:echo 1 > /proc/sys/vm/overcommit_memory
 #
 # Note: If you are embedding a NickelMenu config in your own mod, please name it
 # something unique to avoid overwriting someone's existing configuration. In
