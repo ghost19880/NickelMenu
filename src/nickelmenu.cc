@@ -4,6 +4,7 @@
 #include <QDesktopWidget>
 #include <QEvent>
 #include <QFile>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLayout>
 #include <QMenu>
@@ -332,6 +333,45 @@ extern "C" __attribute__((visibility("default"))) MenuTextItem* _nm_menu_hook(vo
     return AbstractNickelMenuController_createMenuTextItem(_this, menu, label, checkable, checked, thingy);
 }
 
+// default button icons, embedded into the library (the paths are relative to the
+// root of the repository, where make is run)
+asm(
+    ".pushsection .rodata\n"
+    ".hidden nm_icon\n"
+    ".hidden nm_icon_end\n"
+    ".hidden nm_icon_active\n"
+    ".hidden nm_icon_active_end\n"
+    ".global nm_icon\n"
+    ".global nm_icon_end\n"
+    ".global nm_icon_active\n"
+    ".global nm_icon_active_end\n"
+    ".balign 4\n"
+    "nm_icon:\n"
+    ".incbin \"res/icon.png\"\n"
+    "nm_icon_end:\n"
+    ".balign 4\n"
+    "nm_icon_active:\n"
+    ".incbin \"res/icon_active.png\"\n"
+    "nm_icon_active_end:\n"
+    ".balign 4\n"
+    ".popsection\n"
+);
+extern "C" {
+    extern __attribute__((visibility("hidden"))) const unsigned char nm_icon[], nm_icon_end[], nm_icon_active[], nm_icon_active_end[];
+}
+
+// special paths for the embedded icons
+#define NM_ICON_EMBEDDED        "embedded:icon"
+#define NM_ICON_ACTIVE_EMBEDDED "embedded:icon_active"
+
+static QImage nm_menu_image(const char *path) {
+    if (!strcmp(path, NM_ICON_EMBEDDED))
+        return QImage::fromData(nm_icon, static_cast<int>(nm_icon_end - nm_icon), "PNG");
+    if (!strcmp(path, NM_ICON_ACTIVE_EMBEDDED))
+        return QImage::fromData(nm_icon_active, static_cast<int>(nm_icon_active_end - nm_icon_active), "PNG");
+    return QImage(QString(path));
+}
+
 QString nm_menu_pixmap(const char *custom, const char *custom_temp_out, const char *fallback) {
     if (!custom || !custom_temp_out)
         return QString(fallback);
@@ -339,8 +379,8 @@ QString nm_menu_pixmap(const char *custom, const char *custom_temp_out, const ch
     // if there isn't a fallback, we still need something to get the size from
     const char *reference = fallback ? fallback : ":/images/home/main_nav_more.png";
 
-    QImage a;
-    if (!a.load(QString(custom))) {
+    QImage a = nm_menu_image(custom);
+    if (a.isNull()) {
         NM_LOG("nm_menu_pixmap: error loading '%s', falling back to '%s': %s", custom, fallback ? fallback : "(none)", QFile::exists(custom) ? "failed to load image" : "image does not exist");
         return QString(fallback);
     }
@@ -470,9 +510,9 @@ extern "C" __attribute__((visibility("default"))) void _nm_menu_hook2(MainNavVie
     MainNavButton_MainNavButton(btn, parent);
     const char *icon        = nm_global_config_experimental("menu_main_15505_icon");
     const char *icon_active = nm_global_config_experimental("menu_main_15505_icon_active");
-    if (!icon && !icon_active && QFile::exists(NM_CONFIG_DIR "/.icon.png") && QFile::exists(NM_CONFIG_DIR "/.icon_active.png")) {
-        icon        = NM_CONFIG_DIR "/.icon.png";
-        icon_active = NM_CONFIG_DIR "/.icon_active.png";
+    if (!icon && !icon_active) {
+        icon        = NM_ICON_EMBEDDED;
+        icon_active = NM_ICON_ACTIVE_EMBEDDED;
     }
     main_nav_button_configure(btn,
         nm_global_config_experimental("menu_main_15505_label") ?: "NickelMenu",

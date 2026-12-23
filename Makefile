@@ -5,7 +5,7 @@ override LIBRARY  := src/libnm.so
 override SOURCES  += src/action.c src/action_c.c src/action_cc.cc src/argtransform.cc src/config.c src/generator.c src/generator_c.c src/kfmon.c src/nickelmenu.cc src/util.c
 override CFLAGS   += -Wall -Wextra -Werror -fvisibility=hidden
 override CXXFLAGS += -Wall -Wextra -Werror -Wno-missing-field-initializers -isystemlib -fvisibility=hidden -fvisibility-inlines-hidden
-override KOBOROOT += res/doc:$(NM_CONFIG_DIR)/doc res/icon.png:$(NM_CONFIG_DIR)/.icon.png res/icon_active.png:$(NM_CONFIG_DIR)/.icon_active.png
+override KOBOROOT += res/doc:$(NM_CONFIG_DIR)/doc
 
 override SKIPCONFIGURE += strip
 strip:
@@ -27,3 +27,6 @@ endif
 override CPPFLAGS += -DNM_CONFIG_DIR='"$(NM_CONFIG_DIR)"' -DNM_CONFIG_DIR_DISP='"$(patsubst /mnt/onboard/%,KOBOeReader/%,$(NM_CONFIG_DIR))"'
 
 include NickelHook/NickelHook.mk
+
+# embedded with .incbin
+src/nickelmenu.o: res/icon.png res/icon_active.png
