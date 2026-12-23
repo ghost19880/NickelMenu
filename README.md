@@ -9,7 +9,7 @@ Firmware 5.x is not supported yet.
 ## About this fork
 This is an unofficial fork of [pgaskin/NickelMenu](https://github.com/pgaskin/NickelMenu). Please don't report issues with it to the original project. The website and the MobileRead thread are about the original version, which doesn't include these changes.
 
-**Status:** it builds with the official toolchain, the unit tests pass, and the used symbols were checked against firmware 4.9 to 4.44. It has been tested and works on a Kobo Libra H2O, but it hasn't been tried on other models. Back up your eReader first.
+**Status:** it builds with the official toolchain, the unit tests pass, and the used symbols were checked against firmware 4.9 to 4.44. It has been tested and works on a Kobo Libra H2O with firmware 4.38.23852, but it hasn't been tried on other models. Back up your eReader first.
 
 Main changes (see [res/doc](./res/doc) for the details):
 
@@ -19,6 +19,8 @@ Main changes (see [res/doc](./res/doc) for the details):
 - Invalid config lines are skipped and reported instead of disabling the entire config.
 - More settings and views, and better errors for `cmd_output`.
 - Fixes for the `u` and `x` selection transformations (they were swapped), escaping, custom button icons, and memory leaks.
+- Startup items aren't skipped anymore if the eReader was connected over USB shortly after the previous startup.
+- Setting dark mode to the state it's already in doesn't redraw the book anymore (e.g., when waking from sleep).
 
 Changes in behaviour: the button is hidden if there are only items in other menus, it has a different default icon, and configs which relied on `u` and `x` being swapped need to be updated.
 
