@@ -13,6 +13,7 @@
 #include <QKeyEvent>
 
 #include <initializer_list>
+#include <memory>
 
 #include <alloca.h>
 #include <dlfcn.h>
@@ -296,6 +297,8 @@ NM_ACTION_(nickel_setting) {
         NM_ERR_RET(nullptr, "unknown action '%s' for nickel_setting: expected 'toggle', 'enable', or 'disable'", arg1);
 
     SettingsSymbols settings_syms = prepare_Settings_symbols();
+    if (!settings_syms.Settings_saveSetting)
+        return nullptr; // it is empty if any symbol is missing, and the error is passed on
     auto Settings_Settings = settings_syms.Settings_Settings;
     auto Settings_SettingsLegacy = settings_syms.Settings_SettingsLegacy;
     auto Settings_SettingsD = settings_syms.Settings_SettingsD;
@@ -564,13 +567,13 @@ NM_ACTION_(nickel_extras) {
 
 NM_ACTION_(nickel_browser) {
     bool modal;
-    QUrl *url;
-    QString *css;
+    std::unique_ptr<QUrl> url; // these are only released once passed to the browser, so they are freed on errors
+    std::unique_ptr<QString> css;
 
     if (!arg || !*arg) {
         modal = false;
-        url = new QUrl();
-        css = new QString("");
+        url.reset(new QUrl());
+        css.reset(new QString(""));
     } else {
         QString tmp = QString::fromUtf8(arg).trimmed();
 
@@ -582,18 +585,18 @@ NM_ACTION_(nickel_browser) {
         }
 
         if (tmp.contains(' ')) {
-            css = new QString(tmp.section(' ', 1).trimmed());
-            url = new QUrl(tmp.section(' ', 0, 0).trimmed(), QUrl::ParsingMode::StrictMode);
+            css.reset(new QString(tmp.section(' ', 1).trimmed()));
+            url.reset(new QUrl(tmp.section(' ', 0, 0).trimmed(), QUrl::ParsingMode::StrictMode));
             if (!url->isValid() || url->isRelative())
                 NM_ERR_RET(nullptr, "invalid url '%s' (argument: '%s') (note: if your url has spaces, they need to be escaped)", qPrintable(tmp.section(' ', 0, 0)), arg);
         } else if (tmp.length()) {
-            url = new QUrl(tmp, QUrl::ParsingMode::StrictMode);
-            css = new QString("");
+            url.reset(new QUrl(tmp, QUrl::ParsingMode::StrictMode));
+            css.reset(new QString(""));
             if (!url->isValid() || url->isRelative())
                 NM_ERR_RET(nullptr, "invalid url '%s' (argument: '%s') (note: if your url has spaces, they need to be escaped)", qPrintable(tmp.section(' ', 0, 0)), arg);
         } else {
-            url = new QUrl();
-            css = new QString("");
+            url.reset(new QUrl());
+            css.reset(new QString(""));
         }
     }
 
@@ -625,7 +628,7 @@ NM_ACTION_(nickel_browser) {
         NM_CHECK(nullptr, bwm, "could not get shared browser workflow manager pointer");
     }
 
-    BrowserWorkflowManager_openBrowser(bwm, modal, url, css);
+    BrowserWorkflowManager_openBrowser(bwm, modal, url.release(), css.release());
 
     return nm_action_result_silent();
 }
@@ -833,6 +836,8 @@ NM_ACTION_(nickel_orientation) {
     Device *dev = get_Device_getCurrentDevice();
 
     SettingsSymbols settings_syms = prepare_Settings_symbols();
+    if (!settings_syms.Settings_saveSetting)
+        return nullptr; // it is empty if any symbol is missing, and the error is passed on
     auto Settings_Settings = settings_syms.Settings_Settings;
     auto Settings_SettingsLegacy = settings_syms.Settings_SettingsLegacy;
     auto Settings_SettingsD = settings_syms.Settings_SettingsD;
@@ -1174,6 +1179,8 @@ NM_ACTION_(nickel_screenshot) {
 
     // Prepare Settings symbols
     SettingsSymbols settings_syms = prepare_Settings_symbols();
+    if (!settings_syms.Settings_saveSetting)
+        return nullptr; // it is empty if any symbol is missing, and the error is passed on
     auto Settings_Settings = settings_syms.Settings_Settings;
     auto Settings_SettingsLegacy = settings_syms.Settings_SettingsLegacy;
     auto Settings_SettingsD = settings_syms.Settings_SettingsD;
