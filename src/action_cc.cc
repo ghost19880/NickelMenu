@@ -394,9 +394,16 @@ NM_ACTION_(nickel_setting) {
         bool (*ReadingSettings__setDarkMode)(Settings*, bool);
         NM_ACT_XSYM(ReadingSettings__setDarkMode, "_ZN15ReadingSettings11setDarkModeEb", "could not dlsym ReadingSettings::setDarkMode");
 
+        bool cur = ReadingSettings__getDarkMode(settings);
+        vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+
         if (mode == mode_toggle) {
-            v = ReadingSettings__getDarkMode(settings);
-            vtable_ptr(settings) = vtable_target(ReadingSettings_vtable);
+            v = cur;
+        } else if (cur == !v) {
+            // don't save the setting or redraw the book if nothing changed (e.g., for on_wake items)
+            NM_LOG("dark mode is already %s, nothing to do", cur ? "enabled" : "disabled");
+            Settings_SettingsD(settings);
+            return nm_action_result_silent();
         }
 
         ReadingSettings__setDarkMode(settings, !v);
