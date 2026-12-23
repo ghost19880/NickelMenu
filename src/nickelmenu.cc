@@ -18,6 +18,7 @@
 #include <QWidget>
 #include <QWidgetAction>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -930,6 +931,18 @@ static void nm_events_run(nm_menu_location_t loc, bool silent) {
     }
 }
 
+// nm_events_boot_clear removes the boot flag. If it can't (e.g., because the
+// partition is unmounted while connected over USB), it will try again later, as
+// the on_boot items would be incorrectly skipped the next time otherwise.
+static void nm_events_boot_clear() {
+    if (!unlink(NM_BOOT_FLAG))
+        return;
+    if (errno == ENOENT && !access(NM_CONFIG_DIR, F_OK))
+        return; // the partition is mounted, so it was already removed
+    NM_LOG("event: could not remove boot flag, trying again later: %m");
+    nm_later(NM_BOOT_CLEAR_MS, nm_events_boot_clear);
+}
+
 static void nm_events_boot() {
     if (!access(NM_BOOT_FLAG, F_OK)) {
         NM_LOG("event: nickel didn't stay running after the on_boot items were run the last time, skipping them");
@@ -948,10 +961,7 @@ static void nm_events_boot() {
     close(fd);
     sync(); // the directory entry needs to be written too
 
-    nm_later(NM_BOOT_CLEAR_MS, [] {
-        if (unlink(NM_BOOT_FLAG))
-            NM_LOG("event: could not remove boot flag: %m");
-    });
+    nm_later(NM_BOOT_CLEAR_MS, nm_events_boot_clear);
     nm_events_run(NM_MENU_LOCATION(on_boot), false);
 }
 
