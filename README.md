@@ -7,9 +7,9 @@ See the [website](https://pgaskin.net/NickelMenu) and [thread on MobileRead](htt
 Firmware 5.x is not supported yet.
 
 ## About this fork
-This is an unofficial fork of [pgaskin/NickelMenu](https://github.com/pgaskin/NickelMenu). Please don't report issues with it to the original project. The links to the website, releases, and builds in this file are for the original version, which doesn't include these changes.
+This is an unofficial fork of [pgaskin/NickelMenu](https://github.com/pgaskin/NickelMenu). Please don't report issues with it to the original project. The website and the MobileRead thread are about the original version, which doesn't include these changes.
 
-**Status:** it builds with the official toolchain, the unit tests pass, and the used symbols were checked against firmware 4.9 to 4.44. It has only been tried on a single Kobo Libra H2O so far, and not everything has been tested there yet. Back up your eReader first.
+**Status:** it builds with the official toolchain, the unit tests pass, and the used symbols were checked against firmware 4.9 to 4.44. It has been tested and works on a Kobo Libra H2O, but it hasn't been tried on other models. Back up your eReader first.
 
 Main changes (see [res/doc](./res/doc) for the details):
 
@@ -25,7 +25,7 @@ Changes in behaviour: the button is hidden if there are only items in other menu
 Credits: the main menu popover appearance options are by Nathan Fushia, the additional selection menu arguments are based on an unmerged branch by Patrick Gaskin, and the active icon and search submenu fixes are based on ideas from the forks by THE-XSX and Nico Verbruggen.
 
 ## Installation
-You can download pre-built packages of the latest stable release from the [releases](https://github.com/pgaskin/NickelMenu/releases) page, or you can find bleeding-edge builds of each commit from [here](https://github.com/pgaskin/NickelMenu/actions).
+You can download the latest pre-built package of this fork from the [releases](https://github.com/ghost19880/NickelMenu/releases/latest) page. The original version is available [here](https://github.com/pgaskin/NickelMenu/releases).
 
 After you download the package, copy `KoboRoot.tgz` into the `.kobo` folder of your eReader, then eject it.
 
